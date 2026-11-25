@@ -87,6 +87,20 @@ describe("extension entry point", () => {
 		expect([...pi.commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
 	});
 
+	it("completes arguments on the existing commands without opening an ACP connection", async () => {
+		const { pi, ctx } = await load("parent");
+		for (const name of ["antigravity-acp", "gemini-acp"]) {
+			const complete = pi.commands.get(name)!.getArgumentCompletions!;
+			expect(await complete("tool-activity f")).toEqual([{ value: "tool-activity full", label: "full" }]);
+			expect(await complete("doctor --v")).toEqual([{ value: "doctor --verbose", label: "--verbose" }]);
+		}
+		expect([...pi.commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
+		expect(connections).toHaveLength(0);
+		const items = (await pi.commands.get("antigravity-acp")!.getArgumentCompletions!("tool-activity o"))!;
+		await pi.commands.get("antigravity-acp")!.handler(items[0]!.value, ctx as never);
+		expect(ctx.ui.notify).toHaveBeenCalledWith("Antigravity tool activity: off", "info");
+	});
+
 	it("keeps the parent session usable after a child instance shuts down", async () => {
 		await load("parent");
 		const child = await load("child");
