@@ -19,6 +19,7 @@ import { boundedNdjsonStream } from "./bounded-stream.js";
 import { abortError, AntigravityAcpError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
 import { PromptWatchdog } from "./prompt-watchdog.js";
+import { AcpDiagnostics, type AcpOperation } from "./diagnostics.js";
 import { ResourceExhaustionTracker } from "./quota.js";
 import {
 	decodeSessionState,
@@ -51,6 +52,7 @@ export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientConnection;
+	private readonly diagnostics: AcpDiagnostics;
 	private readonly operationTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
@@ -69,8 +71,16 @@ export class AntigravityAcpConnection {
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
 		// Validate before spawning a process, including programmatic timeout overrides.
 		new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined).dispose();
-		this.process = new AntigravityProcess(options);
+		this.diagnostics = new AcpDiagnostics();
+		try {
+			this.process = new AntigravityProcess(options);
+		} catch (error) {
+			this.diagnostics.close();
+			throw error;
+		}
+		this.diagnostics.spawn();
 		this.process.onStderrLine((line) => {
+			this.diagnostics.stderr(line);
 			for (const tracker of this.exhaustion.values()) tracker.noteStderrLine(line);
 		});
 		let rejectProtocolFailure!: (error: Error) => void;
@@ -81,6 +91,7 @@ export class AntigravityAcpConnection {
 		// active. Individual operations still race against the original promise.
 		void this.protocolFailure.catch(() => undefined);
 		this.processFailure = this.process.exited.then(({ code, signal, stderrTail }) => {
+			this.diagnostics.exit(code, signal);
 			const status = signal ? `signal ${signal}` : `code ${String(code)}`;
 			const detail = stderrTail.trim() ? `: ${stderrTail.trim()}` : "";
 			throw new AntigravityAcpError(
@@ -141,7 +152,10 @@ export class AntigravityAcpConnection {
 			}),
 			options.initializeTimeoutMs ?? 30_000,
 			"initialize",
-		);
+		).then((response) => {
+			this.diagnostics.identity(response.agentInfo);
+			return response;
+		});
 		// Initialization can outlive a cancelled catalog refresh.
 		void this.initialized.catch(() => undefined);
 	}
@@ -336,6 +350,7 @@ export class AntigravityAcpConnection {
 	}
 
 	async cancel(sessionId: string): Promise<void> {
+		this.diagnostics.cancel();
 		await this.connection.agent.notify(methods.agent.session.cancel, { sessionId });
 	}
 
@@ -343,9 +358,13 @@ export class AntigravityAcpConnection {
 		return this.closePromise !== undefined || this.connection.signal.aborted || !this.process.alive;
 	}
 
+	get diagnosticsPath(): string | undefined {
+		return this.diagnostics.filePath;
+	}
+
 	async close(): Promise<void> {
 		(this.connection as ClientConnection | undefined)?.close();
-		this.closePromise ??= this.process.close();
+		this.closePromise ??= this.process.close().finally(() => this.diagnostics.close());
 		await this.closePromise;
 	}
 
@@ -437,10 +456,10 @@ export class AntigravityAcpConnection {
 		this.exhaustion.set(request.sessionId, exhaustion);
 		watchdog.arm();
 		try {
-			return await Promise.race([
+			return await this.diagnostics.operation("session/prompt", () => Promise.race([
 				this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); }),
 				this.protocolFailure, this.processFailure, stalled,
-			]);
+			]));
 		} finally {
 			watchdog.dispose();
 			exhaustion.dispose();
@@ -449,10 +468,10 @@ export class AntigravityAcpConnection {
 		}
 	}
 
-	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: string): Promise<T> {
+	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: AcpOperation): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			return await Promise.race([
+			return await this.diagnostics.operation(phase, () => Promise.race([
 				promise.catch((error: unknown) => {
 					throw classifyError(error);
 				}),
@@ -466,7 +485,7 @@ export class AntigravityAcpConnection {
 					}, timeoutMs);
 					timer.unref?.();
 				}),
-			]);
+			]));
 		} finally {
 			if (timer) clearTimeout(timer);
 		}
