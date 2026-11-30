@@ -50,6 +50,15 @@ export class ResourceExhaustionTracker {
 
 	constructor(private readonly onExhausted: (message: string) => void) {}
 
+	get retryCount(): number {
+		return this.retries;
+	}
+
+	/** The last announced retry delay, if agy's log line could be parsed. */
+	get nextRetryDelayMs(): number | undefined {
+		return this.nextDelayMs;
+	}
+
 	noteStderrLine(line: string): void {
 		if (this.done) return;
 		// Each retry follows its own error line; another API error supersedes a 429.

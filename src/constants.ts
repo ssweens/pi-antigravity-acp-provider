@@ -13,5 +13,6 @@ export const REJOIN_TEXT = "Report the result of the Antigravity turn that finis
 export const PERMISSION_RESULT_KIND = "pi-antigravity-acp-permission-v1";
 export const BRIDGED_TOOL_RESULT_KIND = "pi-antigravity-acp-tool-v1";
 export const QUOTA_REQUEST_CHANNEL = "antigravity-acp:quota:request";
+export const ERROR_DIAGNOSTIC_TYPE = "antigravity-acp:error";
 export const DEFAULT_MAX_BINDINGS = 4;
 export const DEFAULT_BINDING_IDLE_MS = 5 * 60_000;

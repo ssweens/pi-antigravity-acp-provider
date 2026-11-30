@@ -666,6 +666,11 @@ describe("quota exhaustion", () => {
 		expect(message.errorMessage).not.toMatch(/\b429\b|rate limit|try again in|reset in/iu);
 		const resetAt = Date.parse(/Resets at (\S+)\.$/u.exec(message.errorMessage!)![1]!);
 		expect(Math.abs(resetAt - (Date.now() + 231 * 60_000))).toBeLessThan(60_000);
+		expect(message.diagnostics).toEqual([expect.objectContaining({
+			type: "antigravity-acp:error",
+			error: expect.objectContaining({ code: "quota" }),
+			details: { reason: "account_exhausted", model: expect.any(String), resetAt: new Date(resetAt).toISOString() },
+		})]);
 		const snapshot = await runtime.snapshot();
 		expect(snapshot.bindings).toBe(1);
 		expect(snapshot.processes[0]?.alive).toBe(true);
@@ -701,6 +706,10 @@ describe("quota exhaustion", () => {
 		const message = await turn(runtime, [user("Reply with exactly: PONG")], "exhausted");
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toMatch(/^Antigravity quota exceeded:/u);
+		expect(message.diagnostics?.[0]).toMatchObject({
+			error: { code: "quota" },
+			details: { reason: "rate_limited", retries: 3 },
+		});
 		expect(isRetryableAssistantError(message)).toBe(false);
 		expect(store.get("exhausted")?.messageCount ?? 0).toBe(0);
 	});

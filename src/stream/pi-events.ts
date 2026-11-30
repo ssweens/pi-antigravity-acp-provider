@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 
 import { AntigravityAcpError, errorMessage } from "../acp/errors.js";
+import { ERROR_DIAGNOSTIC_TYPE } from "../constants.js";
 import { isJsonObject } from "./json.js";
 import { emptyUsage } from "./usage.js";
 
@@ -92,6 +93,15 @@ export class PiEventWriter {
 		this.terminal = true;
 		this.message.stopReason = aborted ? "aborted" : "error";
 		this.message.errorMessage = errorMessage(cause);
+		// Hosts and extensions read the error code and details here instead of parsing errorMessage.
+		if (cause instanceof AntigravityAcpError) {
+			(this.message.diagnostics ??= []).push({
+				type: ERROR_DIAGNOSTIC_TYPE,
+				timestamp: Date.now(),
+				error: { name: cause.name, message: this.message.errorMessage, code: cause.code },
+				...(cause.details ? { details: cause.details } : {}),
+			});
+		}
 		this.stream.push({
 			type: "error",
 			reason: aborted ? "aborted" : "error",

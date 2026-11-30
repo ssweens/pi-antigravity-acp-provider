@@ -941,7 +941,14 @@ export class AntigravityRuntime {
 					: undefined;
 				if (quota) {
 					throw new AntigravityAcpError("quota",
-						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
+						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
+						{
+							details: {
+								reason: "account_exhausted",
+								model: binding.modelId,
+								...(quota.resetAt ? { resetAt: quota.resetAt } : {}),
+							},
+						});
 				}
 				if (binding.contextUsed !== undefined) {
 					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,

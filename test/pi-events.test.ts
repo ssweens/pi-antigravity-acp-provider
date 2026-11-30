@@ -1,6 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 
+import { AntigravityAcpError } from "../src/acp/errors.js";
 import { PiEventWriter } from "../src/stream/pi-events.js";
 
 const model: Model<Api> = {
@@ -98,6 +99,20 @@ describe("PiEventWriter", () => {
 		for await (const event of writer.stream) events.push(event);
 		expect(events).toHaveLength(1);
 		expect(events[0]).toMatchObject({ type: "error", reason: "error" });
+		expect(writer.message.diagnostics).toBeUndefined();
+	});
+
+	it("publishes provider error codes and details as diagnostics", () => {
+		const writer = new PiEventWriter(model);
+		writer.fail(new AntigravityAcpError("quota", "Antigravity quota exceeded for test.", {
+			details: { reason: "account_exhausted", model: "test" },
+		}));
+		expect(writer.message.diagnostics).toEqual([{
+			type: "antigravity-acp:error",
+			timestamp: expect.any(Number),
+			error: { name: "AntigravityAcpError", message: "Antigravity quota exceeded for test.", code: "quota" },
+			details: { reason: "account_exhausted", model: "test" },
+		}]);
 	});
 });
 
