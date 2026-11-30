@@ -17,6 +17,7 @@ A first-class [Pi](https://github.com/earendil-works/pi) provider for **Google A
 - Provides setup, auth-health, logout/account-switching, qualification, quota, and runtime-update commands.
 - Automatically checks for newer managed ACP runtimes once per day, with `automatic`, `notify`, and `manual` update modes.
 - Uses an Ed25519-signed runtime catalog with exact Google artifact URLs, archive hashes and sizes, strict two-file extraction, pre-activation ACP identity/version validation, immutable releases, rollback retention, musl rejection, macOS quarantine cleanup, and Windows process-tree handling.
+- Answers native Antigravity questions through Pi selectors and text inputs, returning the answer to the same running ACP prompt. Dismissed, blocked, or headless questions are cancelled instead of leaving the agent waiting.
 
 ## New-user setup
 

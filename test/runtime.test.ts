@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
@@ -270,6 +270,29 @@ describe("AntigravityRuntime", () => {
 			for await (const _event of second.stream) void _event;
 			expect(second.message.stopReason).toBe("stop");
 			expect((await runtime.snapshot()).processes[0]?.generation).not.toBe(generation);
+		} finally {
+			await runtime.close();
+		}
+	});
+
+	it.each(["abort", "close"])("releases a parked native question on %s", async (operation) => {
+		const runtime = new AntigravityRuntime(
+			(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+		);
+		const controller = new AbortController();
+		try {
+			const writer = runtime.stream(model, { messages: [{ role: "user", content: "native question", timestamp: 1 }] }, {
+				sessionId: "native-question", signal: controller.signal,
+			});
+			const first = await writer.stream.result();
+			const call = first.content.find((block) => block.type === "toolCall");
+			if (call?.type !== "toolCall") throw new Error("missing native question");
+			const form = runtime.getQuestion(call.id)!;
+			form.message = "mutated";
+			expect(runtime.getQuestion(call.id)?.message).toBe("The agent has a question.");
+			if (operation === "abort") controller.abort();
+			else await runtime.closeSession("native-question");
+			await vi.waitFor(() => expect(runtime.getQuestion(call.id)).toBeUndefined());
 		} finally {
 			await runtime.close();
 		}
