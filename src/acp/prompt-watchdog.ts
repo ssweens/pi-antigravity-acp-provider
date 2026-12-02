@@ -1,5 +1,7 @@
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 
+const SUBAGENT_TOOL = "invoke_subagent";
+
 /** Progress, not total turn duration, bounds a prompt. Outstanding work gets
  * a longer but still finite inactivity window; a lost tool update cannot hang forever. */
 export class PromptWatchdog {
@@ -7,6 +9,8 @@ export class PromptWatchdog {
 	private holds = 0;
 	private permissions = 0;
 	private readonly tools = new Set<string>();
+	/** A subagent was launched in this turn and may still be working. */
+	private subagents = false;
 	private disposed = false;
 	private fired = false;
 
@@ -26,7 +30,7 @@ export class PromptWatchdog {
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = undefined;
 		if (this.disposed || this.fired) return;
-		const busy = this.holds > 0 || this.permissions > 0 || this.tools.size > 0;
+		const busy = this.holds > 0 || this.permissions > 0 || this.tools.size > 0 || this.subagents;
 		const duration = busy ? this.workIdleMs : this.idleMs;
 		this.timer = setTimeout(() => {
 			this.timer = undefined;
@@ -41,6 +45,11 @@ export class PromptWatchdog {
 		if (this.disposed || this.fired) return;
 		const update = notification.update;
 		if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+			// agy reports `invoke_subagent` completed as soon as the subagent starts, then sends
+			// nothing until the subagent finishes (672 s of silence observed on agy 1.5.16). No
+			// update marks its end, so the turn keeps the work window until it is over.
+			const name = (update as { name?: unknown }).name;
+			if (name === SUBAGENT_TOOL || update.title === `Run ${SUBAGENT_TOOL}`) this.subagents = true;
 			if (update.status === "completed" || update.status === "failed") this.tools.delete(update.toolCallId);
 			else if (update.sessionUpdate === "tool_call" || update.status === "pending" || update.status === "in_progress") {
 				this.tools.add(update.toolCallId);
@@ -62,6 +71,7 @@ export class PromptWatchdog {
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = undefined;
 		this.tools.clear();
+		this.subagents = false;
 		this.holds = this.permissions = 0;
 	}
 

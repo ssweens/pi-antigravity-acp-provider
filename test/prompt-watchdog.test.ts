@@ -14,6 +14,25 @@ const update: SessionNotification = { sessionId: "s", update: { sessionUpdate: "
 const tool = (status: "in_progress" | "completed" | "failed"): SessionNotification => ({ sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "t", status } });
 
 describe("bounded prompt progress watchdog", () => {
+	it.each([
+		["name", { name: "invoke_subagent", title: "Delegate" }],
+		["title", { title: "Run invoke_subagent" }],
+	])("keeps the work window after a subagent launch reported by %s", (_label, fields) => {
+		const { watch, timeout } = watchdog();
+		const launch = (status: "in_progress" | "completed") => ({ sessionId: "s", update: {
+			sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update", toolCallId: "sub", status, ...fields,
+		} }) as SessionNotification;
+		watch.noteUpdate(launch("in_progress"));
+		// agy completes the call at once and then stays silent while the subagent works.
+		watch.noteUpdate(launch("completed"));
+		watch.noteUpdate(update);
+		vi.advanceTimersByTime(999);
+		expect(timeout).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(true, 1000);
+		watch.dispose();
+	});
+
 	it("allows streaming beyond the former absolute deadline", () => {
 		const { watch, timeout } = watchdog();
 		for (let i = 0; i < 30; i++) { vi.advanceTimersByTime(90); watch.noteUpdate(update); }
