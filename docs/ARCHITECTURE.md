@@ -121,7 +121,7 @@ Recommended deadlines (configuration may tune within safe bounds):
 | Session new/model/mode | 30 s |
 | Prompt idle | 120 s excluding active permission UI |
 | Prompt overall | 10 min |
-| Cancel grace | 1.5 s |
+| Cancel grace | 5 s |
 | SIGTERM → SIGKILL | 1 s |
 | Idle process TTL | 10 min |
 

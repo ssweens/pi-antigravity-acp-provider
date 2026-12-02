@@ -259,6 +259,8 @@ Empty successful responses should still emit `start`, an empty text block start/
 
 ## 8. Cancellation mapping
 
+In a session with a UI, an abort (Escape) does not cancel: the Pi stream ends as `aborted` and the ACP turn keeps running detached, because `session/cancel` makes agy kill the turn's subagents and background tasks. A message sent meanwhile is injected as a second `session/prompt`; agy answers the older prompt `end_turn` and continues the turn under the newer one. The procedure below applies to `/antigravity-acp stop`, to sessions without a UI, and to one-off requests.
+
 Abort procedure:
 
 ```text

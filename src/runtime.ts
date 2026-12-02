@@ -35,6 +35,7 @@ import { AcpSessionStore } from "./acp/session-store.js";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.js";
 import { parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quota.js";
 import {
+	CANCEL_GRACE_MS,
 	DEFAULT_BINDING_IDLE_MS,
 	DEFAULT_MAX_BINDINGS,
 	MANAGED_AUTH_MARKER,
@@ -65,8 +66,6 @@ const PERMISSION_TIMEOUT_MS = 120_000;
 const TOOL_BATCH_MS = 100;
 const QUOTA_CACHE_MS = 60_000;
 const QUOTA_TIMEOUT_MS = 30_000;
-/** Grace for `session/cancel` to settle a turn before its process is closed. */
-const STOP_GRACE_MS = 5_000;
 const MAX_BACKLOG_CHARS = 200_000;
 
 type AntigravityModel = Model<"antigravity-acp">;
@@ -543,13 +542,10 @@ export class AntigravityRuntime {
 		return () => this.backgroundListeners.delete(listener);
 	}
 
-	/** A turn is streaming to Pi and is not parked on a Pi tool, so only ending the slice lets a steer in. */
-	canYieldForSteer(piSessionId: string): boolean {
-		const binding = this.resolved(`sid:${piSessionId}`);
-		return binding !== undefined && this.yieldable(binding);
-	}
-
-	/** Ends the current Pi stream slice so Pi sends its queued steer; the ACP turn keeps running. */
+	/**
+	 * Ends the current Pi stream slice so Pi sends its queued steer; the ACP turn keeps running.
+	 * False when no turn is streaming to Pi or it is parked on a Pi tool, which is a boundary already.
+	 */
 	yieldForSteer(piSessionId: string): boolean {
 		const binding = this.resolved(`sid:${piSessionId}`);
 		if (!binding || !this.yieldable(binding)) return false;
@@ -594,7 +590,7 @@ export class AntigravityRuntime {
 		void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const settled = await Promise.race([completion.then(() => true), new Promise<boolean>((resolve) => {
-			timer = setTimeout(() => resolve(false), STOP_GRACE_MS);
+			timer = setTimeout(() => resolve(false), CANCEL_GRACE_MS);
 			timer.unref?.();
 		})]);
 		clearTimeout(timer);
@@ -1055,7 +1051,7 @@ export class AntigravityRuntime {
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			killTimer = setTimeout(() => {
 				if (binding.turnCompletion === completion) void binding.connection.close();
-			}, 1_500);
+			}, CANCEL_GRACE_MS);
 			killTimer.unref?.();
 		};
 		if (signal.aborted) abort();

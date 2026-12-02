@@ -53,11 +53,10 @@ describe("steering a running ACP turn", () => {
 		await streamed(first, "started");
 		const process = await pid(runtime);
 
-		expect(runtime.canYieldForSteer(SESSION)).toBe(true);
 		expect(runtime.yieldForSteer(SESSION)).toBe(true);
 		const slice = await drain(first);
 		expect(slice.stopReason).toBe("stop");
-		expect(runtime.canYieldForSteer(SESSION)).toBe(false);
+		expect(runtime.yieldForSteer(SESSION)).toBe(false);
 		expect((await runtime.snapshot()).processes[0]?.turn).toBe("detached");
 
 		const second = await drain(start(runtime, [user("background work"), slice, user("finish now please", 2)]));

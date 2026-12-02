@@ -7,6 +7,8 @@ export const ACP_PROTOCOL_VERSION = 1;
 export const MANAGED_AUTH_MARKER = "pi-antigravity-acp:managed-by-antigravity";
 export const PERMISSION_TOOL_NAME = "antigravity_acp_permission";
 export const QUESTION_TOOL_NAME = "antigravity_acp_question";
+/** How long `session/cancel` may take to settle a turn before its process is closed. */
+export const CANCEL_GRACE_MS = 5_000;
 /** Hidden custom message that starts the Pi turn showing a finished background turn's output. */
 export const REJOIN_MESSAGE_TYPE = "antigravity-acp-rejoin";
 export const REJOIN_TEXT = "Report the result of the Antigravity turn that finished in the background.";

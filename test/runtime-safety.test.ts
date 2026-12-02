@@ -13,6 +13,7 @@ import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
 import type { PermissionMode } from "../src/config.js";
+import { CANCEL_GRACE_MS } from "../src/constants.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
 import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
@@ -588,7 +589,7 @@ describe("abort cleanup", () => {
 			pending = internals.awaitContinuation(binding, controller.signal);
 			controller.abort(); expect(binding.connection.cancel).toHaveBeenCalledTimes(1);
 			binding.turnCompletion = new Promise<void>(() => undefined);
-			vi.advanceTimersByTime(1500);
+			vi.advanceTimersByTime(CANCEL_GRACE_MS);
 			expect(binding.connection.close).not.toHaveBeenCalled();
 		} finally { complete?.(); await pending; vi.useRealTimers(); }
 	});

@@ -416,7 +416,7 @@ describe("steering and detaching through the extension", () => {
 		ctx.hasPendingMessages.mockReturnValue(true);
 		await pi.emit("input", { text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 150));
-		expect((await sharedRuntime()).canYieldForSteer("other")).toBe(true);
+		expect((await (await sharedRuntime()).snapshot()).processes[0]?.turn).toBe("attached");
 		await pi.commands.get("antigravity-acp")!.handler("stop", ctx as never);
 		expect((await result).stopReason).toBe("aborted");
 	});

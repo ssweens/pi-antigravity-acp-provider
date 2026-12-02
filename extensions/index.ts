@@ -177,14 +177,18 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		// the steer as a prompt into the same turn.
 		if (event.streamingBehavior !== "steer" || ctx.model?.provider !== PROVIDER_ID) return;
 		const id = ctx.sessionManager.getSessionId();
-		if (!runtime.canYieldForSteer(id)) return;
 		clearTimeout(steerPoll);
 		const deadline = Date.now() + STEER_QUEUE_WAIT_MS;
-		// This handler runs before Pi queues the message; yield only once it is queued.
+		// This handler runs before Pi queues the message, and the steer can land between two
+		// slices: yield only once it is queued and a slice is streaming.
 		const poll = () => {
 			steerPoll = undefined;
-			if (ctx.hasPendingMessages()) runtime.yieldForSteer(id);
-			else if (Date.now() < deadline) steerPoll = setTimeout(poll, STEER_POLL_MS);
+			try {
+				if (ctx.hasPendingMessages() && runtime.yieldForSteer(id)) return;
+			} catch {
+				return; // The session was replaced; its context is no longer usable.
+			}
+			if (Date.now() < deadline) steerPoll = setTimeout(poll, STEER_POLL_MS);
 		};
 		steerPoll = setTimeout(poll, STEER_POLL_MS);
 	});

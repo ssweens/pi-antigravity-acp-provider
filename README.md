@@ -101,6 +101,7 @@ On macOS the Antigravity server keeps the consumer token in the login keychain (
 /antigravity-acp doctor
 /antigravity-acp doctor --verbose
 /antigravity-acp status
+/antigravity-acp stop
 /antigravity-acp quota
 /antigravity-acp update
 /antigravity-acp updates [automatic|notify|manual]
@@ -160,13 +161,29 @@ ACP_RUNTIME_MANIFEST_PRIVATE_KEY_PATH=/secure/key.pem npm run sign:runtime-manif
 
 CI checks Node 22.19.0 and 24, including typechecking, unit tests, packed installation and the full dependency audit. Live authenticated tests are opt-in and are not part of PR CI. See [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md) for update and release policy.
 
+### Steering, Escape and stop
+
+Antigravity runs its own tools and subagents inside one ACP prompt, which Pi sees as one response. The provider keeps that work alive when you interrupt it:
+
+- **Steer (Enter while a turn runs):** the provider ends the current Pi response and sends your message into the running Antigravity turn as a second prompt. Antigravity does not cancel anything: running commands and subagents continue, and the reply resumes in a new Pi response. A follow-up (queued until the turn ends) still waits.
+- **Escape:** Pi detaches and the Antigravity turn keeps running. The footer shows `agy: turn running in background`. Your next message goes into that turn, together with the output Pi missed. If the turn ends first, its reply appears as a new response.
+- **`/antigravity-acp stop`:** cancels the running turn. Antigravity also kills that turn's subagents and background tasks; the ACP process and session stay warm. The process is closed only if Antigravity does not confirm the cancel within 5 seconds.
+
+Limits:
+
+- While Pi is detached, Pi tools and permission prompts are unavailable to the turn: calls to them fail with an explanation and permission requests are denied. Antigravity's built-in tools keep working.
+- Output produced while detached is kept in memory, the newest 200,000 characters, and is lost if Pi exits.
+- Sessions without a UI (print and JSON modes, and child agents loaded without this extension) cancel on abort as before, because nothing could report on or stop a detached turn.
+- Changing models or permission mode while a turn is detached stops that turn.
+- `doctor` shows each binding's `turn` as `idle`, `attached` or `detached`.
+
 ### Turn progress and recovery
 
 Valid provider requests emit Pi's `start` lifecycle event before runtime setup, with empty assistant content. It means the request was accepted, not that setup finished or model output began; text/thinking/tool events still reflect actual agent activity. Pre-aborted or invalid requests can fail without a start event.
 
 Set `PI_ANTIGRAVITY_ACP_DEBUG=1` before launching Pi to persist private, bounded JSONL diagnostics under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/`. They record phase timings, recognized runtime identity, classified errors/retries/stderr signals, cancellation, and exit—not raw ACP payloads or stderr. Live status/doctor lists each binding's log path. Files stop at 256 KiB; retention keeps the ten newest owned files on a best-effort basis. See [diagnostic privacy, limits, and interpretation](docs/DIAGNOSTICS.md).
 
-Prompts are bounded by inactivity, not total turn duration: streaming progress resets a 10-minute idle window. An outstanding native tool, parked Pi tool, or permission request gets a **finite 60-minute no-progress window** instead, so long work survives the former two-minute Pi-tool deadline without making stuck tools wait forever. Cancellation still sends `session/cancel`, answers parked requests, and closes an unresponsive agent after its 1.5-second grace period. The interactive permission broker retains its two-minute response limit. Integrations can override `promptIdleTimeoutMs` and `promptWorkIdleTimeoutMs` in connection options with positive finite durations; initialize/auth/session-setup deadlines are unchanged.
+Prompts are bounded by inactivity, not total turn duration: streaming progress resets a 10-minute idle window. An outstanding native tool, parked Pi tool, or permission request gets a **finite 60-minute no-progress window** instead, so long work survives the former two-minute Pi-tool deadline without making stuck tools wait forever. Stopping a turn still sends `session/cancel`, answers parked requests, and closes an unresponsive agent after its 5-second grace period. The interactive permission broker retains its two-minute response limit. Integrations can override `promptIdleTimeoutMs` and `promptWorkIdleTimeoutMs` in connection options with positive finite durations; initialize/auth/session-setup deadlines are unchanged.
 
 Antigravity 1.4.5 also has its own three-minute MCP call deadline, independent of the provider's watchdog. If the ACP prompt ends while Pi is still executing a tool, the provider releases the abandoned ACP requests. A late Pi result is then included in a new prompt instead of leaving Pi waiting on an already-ended continuation; cancellation remains available. This recovery does not extend Antigravity's MCP deadline.
 

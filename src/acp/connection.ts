@@ -16,7 +16,7 @@ import {
 	type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 
-import { PACKAGE_VERSION } from "../constants.js";
+import { CANCEL_GRACE_MS, PACKAGE_VERSION } from "../constants.js";
 import { boundedNdjsonStream } from "./bounded-stream.js";
 import { abortError, AntigravityAcpError, AcpOperationTimeoutError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
@@ -358,7 +358,7 @@ export class AntigravityAcpConnection {
 				void this.cancel(request.sessionId).catch(() => undefined);
 				cancelTimer = setTimeout(() => {
 					void this.close().finally(() => finish(() => reject(abortError())));
-				}, 1_500);
+				}, CANCEL_GRACE_MS);
 				cancelTimer.unref?.();
 			};
 			signal.addEventListener("abort", onAbort, { once: true });

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AntigravityAcpError } from "../src/acp/errors.js";
+import { CANCEL_GRACE_MS } from "../src/constants.js";
 import { findSessionSelector, sessionModels, sessionModes } from "../src/acp/session-state.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
@@ -364,7 +365,7 @@ describe("AntigravityAcpConnection", () => {
 				const error = await pending.catch((cause: unknown) => cause);
 				expect((error as AntigravityAcpError).code).toBe("aborted");
 				await connection.process.exited;
-				expect(Date.now() - started).toBeLessThan(3_500);
+				expect(Date.now() - started).toBeLessThan(CANCEL_GRACE_MS + 3_000);
 				expect(connection.process.alive).toBe(false);
 			} finally { await connection.close(); }
 		});
