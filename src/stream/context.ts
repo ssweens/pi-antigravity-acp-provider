@@ -68,6 +68,8 @@ export function buildPromptParts(
 	context: Context,
 	fresh: boolean,
 	unseenStart?: number,
+	/** Unseen user messages directly before the latest one are part of the same request (a steering batch). */
+	batch = false,
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -81,7 +83,11 @@ export function buildPromptParts(
 		(unseenStart !== undefined && (!Number.isSafeInteger(unseenStart) || unseenStart < 0 || unseenStart > context.messages.length)))) {
 		throw new AntigravityAcpError("invalid_input", "Warm Pi context has an invalid unseen boundary");
 	}
-	const historyEnd = hasTrailingResults ? context.messages.length : latestIndex;
+	let requestStart = latestIndex;
+	if (batch && !fresh && !hasTrailingResults && unseenStart !== undefined) {
+		while (requestStart > unseenStart && context.messages[requestStart - 1]?.role === "user") requestStart--;
+	}
+	const historyEnd = hasTrailingResults ? context.messages.length : requestStart;
 	// Keep every call/result identity belonging to the active request, including
 	// parallel calls and multi-step tool loops, not only the last result's tail.
 	const pinStart = hasTrailingResults ? latestIndex + 1 : historyEnd;
@@ -111,17 +117,22 @@ export function buildPromptParts(
 	const afterContext = prompt.length > 0 ? REQUEST_BOUNDARY : "";
 	if (hasTrailingResults) prompt.push({ type: "text", text: afterContext + CONTINUATION_LABEL });
 	else if (afterContext) prompt.push({ type: "text", text: `${afterContext}${REQUEST_HEADING}` });
-	const request: ContentBlock[] = [];
-	if (typeof latest.content === "string") {
-		if (latest.content.length > 0) request.push({ type: "text", text: neutralizeSlashCommands(latest.content) });
-	} else {
-		for (const block of latest.content) {
-			if (block.type === "text") request.push({ type: "text", text: neutralizeSlashCommands(block.text) });
-			else request.push({ type: "image", data: block.data, mimeType: block.mimeType });
+	for (let index = requestStart; index <= latestIndex; index++) {
+		const message = context.messages[index];
+		if (message?.role !== "user") continue;
+		const request: ContentBlock[] = [];
+		if (typeof message.content === "string") {
+			if (message.content.length > 0) request.push({ type: "text", text: neutralizeSlashCommands(message.content) });
+		} else {
+			for (const block of message.content) {
+				if (block.type === "text") request.push({ type: "text", text: neutralizeSlashCommands(block.text) });
+				else request.push({ type: "image", data: block.data, mimeType: block.mimeType });
+			}
 		}
+		neutralizeLeadingSlash(request);
+		if (index > requestStart && request.length > 0) prompt.push({ type: "text", text: ENTRY_SEPARATOR });
+		prompt.push(...request);
 	}
-	neutralizeLeadingSlash(request);
-	prompt.push(...request);
 	if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 	return { prompt, messageCount: context.messages.length };
 }

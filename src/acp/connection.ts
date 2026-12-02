@@ -51,6 +51,14 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	maxFrameBytes?: number;
 }
 
+/** Liveness tracking shared by every prompt in flight for one session. */
+interface PromptGuard {
+	watchdog: PromptWatchdog;
+	exhaustion: ResourceExhaustionTracker;
+	stalled: Promise<never>;
+	prompts: number;
+}
+
 export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
@@ -59,8 +67,7 @@ export class AntigravityAcpConnection {
 	private readonly operationTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
-	private readonly watchdogs = new Map<string, PromptWatchdog>();
-	private readonly exhaustion = new Map<string, ResourceExhaustionTracker>();
+	private readonly promptGuards = new Map<string, PromptGuard>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
@@ -84,7 +91,7 @@ export class AntigravityAcpConnection {
 		this.diagnostics.spawn();
 		this.process.onStderrLine((line) => {
 			this.diagnostics.stderr(line);
-			for (const tracker of this.exhaustion.values()) tracker.noteStderrLine(line);
+			for (const guard of this.promptGuards.values()) guard.exhaustion.noteStderrLine(line);
 		});
 		let rejectProtocolFailure!: (error: Error) => void;
 		this.protocolFailure = new Promise<never>((_resolve, reject) => {
@@ -118,8 +125,9 @@ export class AntigravityAcpConnection {
 		// resume. Opt into the full v1 surface, not the experimental v2 protocol.
 		this.connection = client({ name: "pi-antigravity-acp-provider" })
 			.onRequest(methods.client.session.requestPermission, async ({ params: request }) => {
-				this.exhaustion.get(request.sessionId)?.noteProgress();
-				const release = this.watchdogs.get(request.sessionId)?.beginPermission();
+				const guard = this.promptGuards.get(request.sessionId);
+				guard?.exhaustion.noteProgress();
+				const release = guard?.watchdog.beginPermission();
 				try {
 					return (await this.handlers.onPermission?.(request)) ?? { outcome: { outcome: "cancelled" } };
 				} finally {
@@ -128,8 +136,9 @@ export class AntigravityAcpConnection {
 			})
 			.onRequest(methods.client.elicitation.create, async ({ params: request }) => {
 				const sessionId = "sessionId" in request && typeof request.sessionId === "string" ? request.sessionId : undefined;
-				if (sessionId) this.exhaustion.get(sessionId)?.noteProgress();
-				const release = sessionId ? this.watchdogs.get(sessionId)?.hold() : undefined;
+				const guard = sessionId ? this.promptGuards.get(sessionId) : undefined;
+				guard?.exhaustion.noteProgress();
+				const release = guard?.watchdog.hold();
 				try {
 					return (await this.handlers.onElicitation?.(request)) ?? { action: "cancel" };
 				} finally {
@@ -137,8 +146,9 @@ export class AntigravityAcpConnection {
 				}
 			})
 			.onNotification(methods.client.session.update, async ({ params: notification }) => {
-				this.watchdogs.get(notification.sessionId)?.noteUpdate(notification);
-				this.exhaustion.get(notification.sessionId)?.noteProgress();
+				const guard = this.promptGuards.get(notification.sessionId);
+				guard?.watchdog.noteUpdate(notification);
+				guard?.exhaustion.noteProgress();
 				if (notification.update.sessionUpdate === "config_option_update") {
 					this.updateSessionState(notification.sessionId, notification.update);
 				} else if (notification.update.sessionUpdate === "current_mode_update") {
@@ -323,7 +333,7 @@ export class AntigravityAcpConnection {
 
 	/** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
 	holdPromptWatchdog(sessionId: string): () => void {
-		return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
+		return this.promptGuards.get(sessionId)?.watchdog.hold() ?? (() => undefined);
 	}
 
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
@@ -450,11 +460,29 @@ export class AntigravityAcpConnection {
 	}
 
 	private async withProgressWatchdog(request: PromptRequest): Promise<PromptResponse> {
-		if (this.watchdogs.has(request.sessionId)) {
-			throw new AntigravityAcpError("invalid_input", "An ACP prompt is already running for this session");
+		// agy accepts a prompt while another runs: it answers the older one `end_turn` at once and
+		// carries the turn on under the newer one. Overlapping prompts share one liveness guard.
+		const guard = this.promptGuards.get(request.sessionId) ?? this.createPromptGuard(request.sessionId);
+		guard.prompts += 1;
+		try {
+			return await this.diagnostics.operation("session/prompt", () => Promise.race([
+				this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); }),
+				this.protocolFailure, this.processFailure, guard.stalled,
+			]));
+		} finally {
+			guard.prompts -= 1;
+			if (guard.prompts === 0) {
+				guard.watchdog.dispose();
+				guard.exhaustion.dispose();
+				this.promptGuards.delete(request.sessionId);
+			}
 		}
+	}
+
+	private createPromptGuard(sessionId: string): PromptGuard {
 		let rejectStall!: (error: Error) => void;
 		const stalled = new Promise<never>((_resolve, reject) => { rejectStall = reject; });
+		void stalled.catch(() => undefined);
 		const watchdog = new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, (busy, ms) => {
 			const detail = this.process.stderrTail.trim() ? `: ${this.process.stderrTail.trim()}` : "";
 			rejectStall(new AntigravityAcpError("timeout",
@@ -466,20 +494,10 @@ export class AntigravityAcpConnection {
 			rejectStall(new AntigravityAcpError("quota", message));
 			void this.close().catch(() => undefined);
 		});
-		this.watchdogs.set(request.sessionId, watchdog);
-		this.exhaustion.set(request.sessionId, exhaustion);
+		const guard: PromptGuard = { watchdog, exhaustion, stalled, prompts: 0 };
+		this.promptGuards.set(sessionId, guard);
 		watchdog.arm();
-		try {
-			return await this.diagnostics.operation("session/prompt", () => Promise.race([
-				this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); }),
-				this.protocolFailure, this.processFailure, stalled,
-			]));
-		} finally {
-			watchdog.dispose();
-			exhaustion.dispose();
-			this.watchdogs.delete(request.sessionId);
-			this.exhaustion.delete(request.sessionId);
-		}
+		return guard;
 	}
 
 	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: AcpOperation): Promise<T> {

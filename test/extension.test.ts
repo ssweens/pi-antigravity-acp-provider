@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AntigravityAcpError } from "../src/acp/errors.js";
 import { parseUsageQuota } from "../src/acp/usage-quota.js";
-import { QUOTA_REQUEST_CHANNEL, QUESTION_TOOL_NAME } from "../src/constants.js";
+import { QUOTA_REQUEST_CHANNEL, QUESTION_TOOL_NAME, REJOIN_MESSAGE_TYPE, REJOIN_TEXT } from "../src/constants.js";
 import { PERMISSION_TOOL_NAME } from "../src/runtime.js";
 import {
 	createFakeContext,
@@ -351,3 +351,108 @@ describe("live quota", () => {
 		expect(pi.listeners.get(QUOTA_REQUEST_CHANNEL)).toHaveLength(0);
 	});
 });
+
+// Synthetic ACP processes only: no Google account or real agent actions.
+describe("steering and detaching through the extension", () => {
+	const WAIT = { timeout: 15_000, interval: 20 };
+	const calls = (method: string) => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+		.map((line) => JSON.parse(line) as { method: string }).filter((entry) => entry.method === method);
+	/** Starts a turn that outlives its request and waits for its first output. */
+	async function startBackground(sessionId: string, prompt: string, signal?: AbortSignal) {
+		const provider = registry.get("antigravity-acp")!;
+		const events = provider.streamSimple(model, normalizeContext({ messages: [user(prompt)] }),
+			{ sessionId, apiKey: "test-key", ...(signal ? { signal } : {}) });
+		const iterator = events[Symbol.asyncIterator]();
+		for (;;) {
+			const next = await iterator.next();
+			if (next.done) throw new Error(`turn ended before streaming: ${(await events.result()).errorMessage}`);
+			if (next.value.type === "text_delta") break;
+		}
+		return { result: events.result() };
+	}
+
+	it("ends the slice for a steer once Pi has queued it", async () => {
+		const { pi, ctx } = await load("steer");
+		const { result } = await startBackground("steer", "background work");
+		let settled = false;
+		void result.then(() => { settled = true; });
+		// A follow-up waits for the turn to end by design.
+		ctx.hasPendingMessages.mockReturnValue(true);
+		await pi.emit("input", { text: "later", source: "interactive", streamingBehavior: "followUp" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(settled).toBe(false);
+		ctx.hasPendingMessages.mockReturnValue(false);
+		await pi.emit("input", { text: "finish now", source: "interactive", streamingBehavior: "steer" }, ctx);
+		// The handler runs before Pi queues the message; nothing ends until it is queued.
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(settled).toBe(false);
+		ctx.hasPendingMessages.mockReturnValue(true);
+		const slice = await result;
+		expect(slice.stopReason).toBe("stop");
+
+		const final = await stream([user("background work"), slice, user("finish now", 2)], "steer");
+		expect(final.content).toEqual([{ type: "text", text: "[steer: finish now]background done" }]);
+		expect(calls("session/cancel")).toHaveLength(0);
+	});
+
+	it("leaves other providers' steers alone", async () => {
+		const { pi, ctx } = await load("other");
+		const { result } = await startBackground("other", "background work");
+		ctx.model.provider = "anthropic";
+		ctx.hasPendingMessages.mockReturnValue(true);
+		await pi.emit("input", { text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect((await sharedRuntime()).canYieldForSteer("other")).toBe(true);
+		await pi.commands.get("antigravity-acp")!.handler("stop", ctx as never);
+		expect((await result).stopReason).toBe("aborted");
+	});
+
+	it("detaches on Escape, reports the running turn, and brings its reply back", async () => {
+		const { pi, ctx } = await load("detach");
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		const controller = new AbortController();
+		const { result } = await startBackground("detach", "background work 600ms", controller.signal);
+		controller.abort();
+		const aborted = await result;
+		expect(aborted.stopReason).toBe("aborted");
+		await pi.emit("agent_settled", { aborted: true }, ctx);
+		expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("antigravity-acp", "agy: turn running in background");
+		expect(ctx.ui.notify.mock.calls.at(-1)?.[0]).toContain("/antigravity-acp stop");
+
+		await vi.waitFor(() => expect(pi.sendMessage).toHaveBeenCalledTimes(1), WAIT);
+		expect(pi.sendMessage).toHaveBeenCalledWith(
+			{ customType: REJOIN_MESSAGE_TYPE, content: REJOIN_TEXT, display: false }, { triggerTurn: true });
+		expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("antigravity-acp", undefined);
+		expect(calls("session/cancel")).toHaveLength(0);
+
+		const replay = await stream([user("background work 600ms"), aborted, user(REJOIN_TEXT, 2)], "detach");
+		expect(replay.content).toEqual([{ type: "text", text: "background done" }]);
+		expect(calls("session/prompt")).toHaveLength(1);
+	});
+
+	it("stops a detached turn with the stop command", async () => {
+		const { pi, ctx } = await load("stop");
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		const command = pi.commands.get("antigravity-acp")!;
+		await command.handler("stop", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["No Antigravity turn is running in this session.", "info"]);
+
+		const controller = new AbortController();
+		const { result } = await startBackground("stop", "background work", controller.signal);
+		controller.abort();
+		await result;
+		await pi.emit("agent_settled", { aborted: true }, ctx);
+		await command.handler("stop", ctx as never);
+		expect(calls("session/cancel")).toHaveLength(1);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Antigravity turn stopped.", "info"]);
+		expect(pi.sendMessage).not.toHaveBeenCalled();
+		expect((await (await sharedRuntime()).snapshot()).processes[0]).toMatchObject({ alive: true, turn: "idle" });
+	});
+});
+
+async function sharedRuntime() {
+	const { acquireSharedRuntime } = await import("../src/shared-runtime.js");
+	const shared = acquireSharedRuntime();
+	shared.refs -= 1;
+	return shared.runtime;
+}

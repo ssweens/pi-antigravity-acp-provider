@@ -28,14 +28,25 @@ let mcpServer;
 let resumeAfterPermission;
 // Set while a bridge call and a permission request from the same inference are both outstanding.
 let resolveMixedPermission;
+// The prompt carrying a turn that outlives its request, as agy's subagent turns do.
+let backgroundPromptId;
+let backgroundTimer;
+// A Pi tool call the background turn is still waiting on; the turn cannot end before it returns.
+let backgroundTool = Promise.resolve();
 
 for await (const line of rl) {
 	if (!line.trim()) continue;
 	const message = JSON.parse(line);
 	if (!("id" in message)) {
+		if (process.env.FAKE_AGENT_LOG_FILE && message.method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE, JSON.stringify({ method: message.method }) + "\n");
 		if (message.method === "session/cancel" && elicitationPromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: elicitationPromptId, result: { stopReason: "cancelled" } });
 			elicitationPromptId = undefined;
+		}
+		if (message.method === "session/cancel" && backgroundPromptId !== undefined) {
+			clearTimeout(backgroundTimer);
+			send({ jsonrpc: "2.0", id: backgroundPromptId, result: { stopReason: "cancelled" } });
+			backgroundPromptId = undefined;
 		}
 		if (message.method === "session/cancel" && hangingPromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: hangingPromptId, result: { stopReason: "cancelled" } });
@@ -233,6 +244,35 @@ for await (const line of rl) {
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		// agy takes a prompt while a turn runs: the older prompt ends `end_turn` at once and the
+		// turn, with its running work, carries on under the newer one.
+		const chunk = (value) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } } });
+		const finishBackground = (reply) => {
+			clearTimeout(backgroundTimer);
+			chunk(reply);
+			send({ jsonrpc: "2.0", id: backgroundPromptId, result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 2, totalTokens: 22 } } });
+			backgroundPromptId = undefined;
+		};
+		if (backgroundPromptId !== undefined) {
+			send({ jsonrpc: "2.0", id: backgroundPromptId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } } });
+			backgroundPromptId = id;
+			const steer = params.prompt.filter((block) => block.type === "text").at(-1)?.text ?? "";
+			chunk(`[steer: ${steer}]`);
+			if (text.includes("finish now")) void backgroundTool.then(() => finishBackground("background done"));
+			continue;
+		}
+		const background = /background work(?: (\d+)ms)?/u.exec(text);
+		if (background) {
+			backgroundPromptId = id;
+			chunk("started ");
+			if (text.includes("then bridge") && mcpServer) {
+				backgroundTool = new Promise((resolve) => setTimeout(resolve, Number(process.env.FAKE_BRIDGE_DELAY_MS ?? 150)))
+					.then(() => invokeMcpTool(mcpServer, "late call")).then((result) => chunk(`[tool: ${result}]`)).catch(() => undefined);
+			}
+			if (background[1]) backgroundTimer = setTimeout(() => finishBackground("background done"), Number(background[1]));
+			continue;
+		}
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
 		const slash = joined === "/logout" ? "logout" : /^\/usage(?:\s|$)/iu.test(joined) ? "usage"

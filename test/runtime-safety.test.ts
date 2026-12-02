@@ -546,7 +546,7 @@ describe("abort cleanup", () => {
 		const release = vi.fn();
 		const binding = { session: { sessionId: "unit" }, connection: { holdPromptWatchdog: () => release },
 			writer: { finished: false, toolCall: () => { throw new Error("writer failed"); } }, permission: undefined,
-			pendingTools: new Map(), abortRequested: false, toolBatchTimer: undefined };
+			pendingTools: new Map(), abortRequested: false, writerWaiters: [] as Array<() => void>, toolBatchTimer: undefined };
 		expect(await internals.requestPiTool(binding, { id: "one", name: "echo", arguments: {} })).toMatchObject({ isError: true });
 		expect(release).toHaveBeenCalledTimes(1); expect(binding.pendingTools.size).toBe(0);
 		binding.abortRequested = true;
@@ -559,7 +559,7 @@ describe("abort cleanup", () => {
 		try {
 			const { runtime } = setup();
 			const internals = runtime as unknown as { requestPermission(binding: unknown, request: unknown): Promise<unknown> };
-			const binding = { session: { sessionId: "unit" }, abortRequested: false, permission: undefined,
+			const binding = { session: { sessionId: "unit" }, abortRequested: false, writerWaiters: [] as Array<() => void>, permission: undefined,
 				writer: { finished: true, toolCall: vi.fn(() => { throw new Error("cannot expose"); }), done: vi.fn() } };
 			const request = { sessionId: "unit", options: [], toolCall: { toolCallId: "native" } };
 			const cancelled = { outcome: { outcome: "cancelled" } };
@@ -581,7 +581,7 @@ describe("abort cleanup", () => {
 		try {
 			const { runtime } = setup();
 			const internals = runtime as unknown as { awaitContinuation(binding: unknown, signal?: AbortSignal): Promise<void> };
-			const binding = { session: { sessionId: "unit" }, abortRequested: false, pendingTools: new Map(),
+			const binding = { session: { sessionId: "unit" }, abortRequested: false, writerWaiters: [] as Array<() => void>, pendingTools: new Map(),
 				turnCompletion: new Promise<void>((resolve) => { complete = resolve; }),
 				connection: { cancel: vi.fn(async () => undefined), close: vi.fn(async () => undefined) } };
 			const controller = new AbortController();
@@ -597,7 +597,7 @@ describe("abort cleanup", () => {
 		const { runtime } = setup();
 		const internals = runtime as unknown as { awaitContinuation(binding: unknown, signal?: AbortSignal): Promise<void> };
 		let complete!: () => void;
-		const binding = { turnCompletion: undefined as Promise<void> | undefined, abortRequested: false, session: { sessionId: "unit" }, connection: { cancel: vi.fn(async () => undefined), close: vi.fn(async () => undefined) } };
+		const binding = { turnCompletion: undefined as Promise<void> | undefined, abortRequested: false, writerWaiters: [] as Array<() => void>, session: { sessionId: "unit" }, connection: { cancel: vi.fn(async () => undefined), close: vi.fn(async () => undefined) } };
 		await expect(internals.awaitContinuation(binding, AbortSignal.abort())).rejects.toMatchObject({ code: "protocol" });
 		expect(binding.abortRequested).toBe(false); expect(binding.connection.cancel).not.toHaveBeenCalled();
 		binding.turnCompletion = new Promise<void>((resolve) => { complete = resolve; });

@@ -17,6 +17,7 @@ export interface FakeExtensionApi {
 	commands: Map<string, Command>;
 	handlers: Map<string, Handler[]>;
 	listeners: Map<string, EventListener[]>;
+	sendMessage: ReturnType<typeof vi.fn>;
 	emit(type: string, payload: object, ctx: FakeContext): Promise<void>;
 }
 
@@ -26,7 +27,9 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 	const commands = new Map<string, Command>();
 	const handlers = new Map<string, Handler[]>();
 	const listeners = new Map<string, EventListener[]>();
+	const sendMessage = vi.fn();
 	const api = {
+		sendMessage,
 		registerProvider(provider: Provider) {
 			providers.push(provider);
 			registry.set(provider.id, provider);
@@ -58,6 +61,7 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 		commands,
 		handlers,
 		listeners,
+		sendMessage,
 		async emit(type, payload, ctx) {
 			for (const handler of handlers.get(type) ?? []) await handler({ type, ...payload }, ctx);
 		},
@@ -68,7 +72,10 @@ export interface FakeContext {
 	cwd: string;
 	hasUI: true;
 	sessionManager: { getSessionId(): string };
-	ui: { select: ReturnType<typeof vi.fn>; notify: ReturnType<typeof vi.fn> };
+	model: { provider: string };
+	isIdle: ReturnType<typeof vi.fn>;
+	hasPendingMessages: ReturnType<typeof vi.fn>;
+	ui: { select: ReturnType<typeof vi.fn>; notify: ReturnType<typeof vi.fn>; setStatus: ReturnType<typeof vi.fn> };
 }
 
 export function createFakeContext(options: { sessionId: string; cwd?: string; selectAnswer?: (labels: string[]) => string | undefined }): FakeContext {
@@ -76,7 +83,11 @@ export function createFakeContext(options: { sessionId: string; cwd?: string; se
 		cwd: options.cwd ?? process.cwd(),
 		hasUI: true,
 		sessionManager: { getSessionId: () => options.sessionId },
+		model: { provider: "antigravity-acp" },
+		isIdle: vi.fn(() => true),
+		hasPendingMessages: vi.fn(() => false),
 		ui: {
+			setStatus: vi.fn(),
 			select: vi.fn(async (_title: string, labels: string[]) => options.selectAnswer?.(labels)),
 			notify: vi.fn(),
 		},
