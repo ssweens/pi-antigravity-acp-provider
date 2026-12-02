@@ -13,7 +13,7 @@ import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
 import type { PermissionMode } from "../src/config.js";
-import { CANCEL_GRACE_MS } from "../src/constants.js";
+import { CANCEL_GRACE_MS, DELEGATION_POLICY } from "../src/constants.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
 import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
@@ -1222,5 +1222,31 @@ describe("closed connection eviction and retry recovery", () => {
 				text: "Continue the current Pi user request already given in this session. Incorporate the latest tool results without repeating completed tool actions.",
 			},
 		]);
+	});
+});
+
+describe("subagent delegation policy", () => {
+	const delegate = [...tools, { name: "delegate", description: "Run a child agent", parameters: Type.Object({ task: Type.String() }) }];
+	const sessionCalls = (entries: () => Array<{ method: string }>) => (entries() as Array<{ method: string; params?: { _meta?: unknown } }>)
+		.filter((entry) => ["session/new", "session/resume", "session/load"].includes(entry.method));
+
+	it("tells agy to delegate through Pi on new and restored sessions when delegate is bridged", async () => {
+		const initial = setup();
+		const store = new AcpSessionStore(path.join(initial.root, "sessions.json"));
+		const first = setup(undefined, "yolo", store);
+		const message = await drain(first.runtime.stream(model, { tools: delegate, messages: [user("hello")] }, { sessionId: "policy", apiKey: "test-key" }));
+		expect(message.stopReason).toBe("stop");
+		await first.runtime.close();
+		const restored = setup(undefined, "yolo", store);
+		await drain(restored.runtime.stream(model, { tools: delegate, messages: [user("hello"), message, user("next", 2)] }, { sessionId: "policy", apiKey: "test-key" }));
+		const calls = [...sessionCalls(first.entries), ...sessionCalls(restored.entries)];
+		expect(calls.map((call) => call.method)).toEqual(["session/new", "session/resume"]);
+		for (const call of calls) expect(call.params?._meta).toEqual({ antigravity: { systemPrompt: { append: DELEGATION_POLICY } } });
+	});
+
+	it.each([["no delegate tool", tools, undefined], ["no MCP bridge", delegate, "no-mcp"]] as const)("keeps native subagents with %s", async (_label, offered, scenario) => {
+		const { runtime, entries } = setup(scenario);
+		await drain(runtime.stream(model, { tools: [...offered], messages: [user("hello")] }, { sessionId: "policy", apiKey: "test-key" }));
+		expect(sessionCalls(entries)[0]?.params).not.toHaveProperty("_meta");
 	});
 });

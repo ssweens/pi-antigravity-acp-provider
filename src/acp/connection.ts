@@ -224,11 +224,12 @@ export class AntigravityAcpConnection {
 		cwd: string,
 		signal?: AbortSignal,
 		mcpServers: McpServer[] = [],
+		systemPromptAppend?: string,
 	): Promise<AcpNewSessionResponse> {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, ...sessionMeta(systemPromptAppend) }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -247,11 +248,12 @@ export class AntigravityAcpConnection {
 		cwd: string,
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
+		systemPromptAppend?: string,
 	): Promise<SessionState> {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, ...sessionMeta(systemPromptAppend) }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -265,11 +267,12 @@ export class AntigravityAcpConnection {
 		cwd: string,
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
+		systemPromptAppend?: string,
 	): Promise<SessionState> {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, ...sessionMeta(systemPromptAppend) }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),
@@ -528,6 +531,11 @@ export class AntigravityAcpConnection {
 			if (timer) clearTimeout(timer);
 		}
 	}
+}
+
+/** agy does not keep an appended system prompt across processes: send it on new, load and resume alike. */
+function sessionMeta(systemPromptAppend: string | undefined): { _meta?: { antigravity: { systemPrompt: { append: string } } } } {
+	return systemPromptAppend ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } } : {};
 }
 
 function classifyError(error: unknown): Error {

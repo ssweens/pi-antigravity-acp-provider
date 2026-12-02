@@ -37,6 +37,8 @@ import { parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quot
 import {
 	CANCEL_GRACE_MS,
 	DEFAULT_BINDING_IDLE_MS,
+	DELEGATE_TOOL_NAME,
+	DELEGATION_POLICY,
 	DEFAULT_MAX_BINDINGS,
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
@@ -1251,6 +1253,9 @@ export class AntigravityRuntime {
 				mcpServer = await bridge.start();
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
+			// Only when agy can actually reach Pi's delegate tool; otherwise its own subagents stay.
+			const policy = mcpServer && tools.some((tool) => tool.name === DELEGATE_TOOL_NAME) &&
+				!omittedTools.some((tool) => tool.name === DELEGATE_TOOL_NAME) ? DELEGATION_POLICY : undefined;
 			const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
 			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
@@ -1258,7 +1263,7 @@ export class AntigravityRuntime {
 			if (saved?.cwd === cwd) {
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
-						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal);
+						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal, policy);
 						session = { sessionId: saved.acpSessionId, ...resumed };
 						restored = true;
 					} catch {
@@ -1267,7 +1272,7 @@ export class AntigravityRuntime {
 				}
 				if (!session && initialize.agentCapabilities?.loadSession === true) {
 					try {
-						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal);
+						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal, policy);
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
 					} catch {
@@ -1275,7 +1280,7 @@ export class AntigravityRuntime {
 					}
 				}
 			}
-			session ??= await connection.newSession(cwd, signal, mcpServers);
+			session ??= await connection.newSession(cwd, signal, mcpServers, policy);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const mode = this.permissionMode;
 			const serverMode = resolveServerMode(session, mode);

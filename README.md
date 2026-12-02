@@ -177,6 +177,12 @@ Limits:
 - Changing models or permission mode while a turn is detached stops that turn.
 - `doctor` shows each binding's `turn` as `idle`, `attached` or `detached`.
 
+### Subagents
+
+When Pi's `delegate` tool is available to the session, the provider appends a policy to Antigravity's system prompt on every new, loaded and resumed session: delegate through `pi_delegate` and `pi_delegate_ctl`, not through Antigravity's own `invoke_subagent`, `define_subagent`, `manage_subagents` or `swarm`. Pi's children are visible in Pi, can be waited on, steered and cancelled one at a time, and report when they finish. Antigravity's own subagents send nothing to the client while they run or when they end.
+
+This is an instruction to the model, not an enforced block: the Antigravity CLI ignores the ACP tool filters, so the native tools stay callable. Without the `delegate` tool, or without the MCP bridge, nothing is appended and Antigravity uses its own subagents.
+
 ### Turn progress and recovery
 
 Valid provider requests emit Pi's `start` lifecycle event before runtime setup, with empty assistant content. It means the request was accepted, not that setup finished or model output began; text/thinking/tool events still reflect actual agent activity. Pre-aborted or invalid requests can fail without a start event.

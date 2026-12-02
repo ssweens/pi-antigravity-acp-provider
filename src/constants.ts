@@ -7,6 +7,18 @@ export const ACP_PROTOCOL_VERSION = 1;
 export const MANAGED_AUTH_MARKER = "pi-antigravity-acp:managed-by-antigravity";
 export const PERMISSION_TOOL_NAME = "antigravity_acp_permission";
 export const QUESTION_TOOL_NAME = "antigravity_acp_question";
+/** pi-delegate's tool, bridged to agy as `pi_delegate`. */
+export const DELEGATE_TOOL_NAME = "delegate";
+/**
+ * agy's own subagents are invisible to Pi: no progress or completion reaches the client, and they
+ * cannot be steered or stopped singly. When Pi's delegate tool is bridged, agy is told to use it.
+ */
+export const DELEGATION_POLICY = [
+	"Subagent policy for this host:",
+	"To delegate work to a subagent, call the `pi_delegate` tool of the `pi-bridge` MCP server, and use `pi_delegate_ctl` to wait for, check, steer or cancel that run.",
+	"Do not call `invoke_subagent`, `define_subagent`, `manage_subagents` or `swarm`. The user works in Pi and cannot see, steer or stop subagents started with those tools.",
+].join("\n");
+
 /** How long `session/cancel` may take to settle a turn before its process is closed. */
 export const CANCEL_GRACE_MS = 5_000;
 /** Hidden custom message that starts the Pi turn showing a finished background turn's output. */
