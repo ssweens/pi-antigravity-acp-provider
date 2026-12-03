@@ -159,7 +159,7 @@ npm run refresh:runtime-manifest
 ACP_RUNTIME_MANIFEST_PRIVATE_KEY_PATH=/secure/key.pem npm run sign:runtime-manifest
 ```
 
-CI checks Node 22.19.0 and 24, including typechecking, unit tests, packed installation and the full dependency audit. Live authenticated tests are opt-in and are not part of PR CI. See [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md) for update and release policy.
+There is no CI. Run `npm run check` (typecheck and unit tests) before landing; live authenticated tests are opt-in. See [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md) for update and release policy.
 
 ### Steering, Escape and stop
 
