@@ -470,3 +470,16 @@ async function sharedRuntime() {
 	shared.refs -= 1;
 	return shared.runtime;
 }
+
+describe("shared runtime across code changes", () => {
+	it("does not reuse a runtime built by other code under the same package version", async () => {
+		const key = Symbol.for("pi-antigravity-acp:runtime");
+		const { PACKAGE_VERSION } = await import("../src/constants.js");
+		const stale = { runtime: { quota: vi.fn(), close: vi.fn(async () => undefined) }, provider: { id: "antigravity-acp" }, refs: 0, version: PACKAGE_VERSION };
+		(globalThis as Record<symbol, unknown>)[key] = stale;
+		const { pi } = await load("reloaded");
+		expect(pi.handlers.get("input")).toHaveLength(1);
+		expect(pi.providers[0]).not.toBe(stale.provider);
+		expect(stale.runtime.close).toHaveBeenCalledTimes(1);
+	});
+});

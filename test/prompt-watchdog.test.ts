@@ -1,6 +1,6 @@
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PromptWatchdog } from "../src/acp/prompt-watchdog.js";
+import { PromptWatchdog, SUBAGENT_IDLE_MS } from "../src/acp/prompt-watchdog.js";
 
 afterEach(() => vi.useRealTimers());
 function watchdog() {
@@ -14,6 +14,21 @@ const update: SessionNotification = { sessionId: "s", update: { sessionUpdate: "
 const tool = (status: "in_progress" | "completed" | "failed"): SessionNotification => ({ sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "t", status } });
 
 describe("bounded prompt progress watchdog", () => {
+	it("limits a silent subagent turn to 30 minutes, below the outstanding-tool window", () => {
+		vi.useFakeTimers();
+		const timeout = vi.fn();
+		const watch = new PromptWatchdog(10 * 60_000, 60 * 60_000, timeout);
+		watch.arm();
+		watch.noteUpdate({ sessionId: "s", update: { sessionUpdate: "tool_call", toolCallId: "sub", status: "in_progress", title: "Run invoke_subagent" } } as SessionNotification);
+		watch.noteUpdate({ sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "sub", status: "completed", title: "Run invoke_subagent" } } as SessionNotification);
+		expect(SUBAGENT_IDLE_MS).toBe(30 * 60_000);
+		vi.advanceTimersByTime(SUBAGENT_IDLE_MS - 1);
+		expect(timeout).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(true, SUBAGENT_IDLE_MS);
+		watch.dispose();
+	});
+
 	it.each([
 		["name", { name: "invoke_subagent", title: "Delegate" }],
 		["title", { title: "Run invoke_subagent" }],
