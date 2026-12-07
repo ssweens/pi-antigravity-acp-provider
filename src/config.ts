@@ -71,18 +71,45 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 }
 
 export function savePermissionMode(mode: PermissionMode, file = resolveConfigPath()): void {
-	writeConfig({ ...loadConfig(file), permissions: mode }, file);
+	saveConfigChange({ permissions: mode }, file);
 }
 
 export function saveRuntimeUpdateMode(mode: RuntimeUpdateMode, file = resolveConfigPath()): void {
-	writeConfig({ ...loadConfig(file), runtimeUpdates: mode }, file);
+	saveConfigChange({ runtimeUpdates: mode }, file);
 }
 
 export function saveToolActivityMode(mode: ToolActivityMode, file = resolveConfigPath()): void {
-	writeConfig({ ...loadConfig(file), toolActivity: mode }, file);
+	saveConfigChange({ toolActivity: mode }, file);
 }
 
-function writeConfig(config: AntigravityAcpConfig, file: string): void {
+/** Write one setting and keep every other key as written, including keys this version does not know. */
+function saveConfigChange(change: Partial<AntigravityAcpConfig>, file: string): void {
+	if (file === resolveConfigPath()) migrateConfig(file);
+	writeConfig({ ...readConfigForWrite(file), ...change }, file);
+}
+
+/** The file's JSON as written. Missing: empty. A file that exists but is not a JSON object is refused, never replaced. */
+function readConfigForWrite(file: string): Record<string, unknown> {
+	let text: string;
+	try {
+		text = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		throw new Error(`${file} is not valid JSON (${(error as Error).message}); fix or remove it, it was not overwritten`);
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error(`${file} does not hold a JSON object; fix or remove it, it was not overwritten`);
+	}
+	return parsed as Record<string, unknown>;
+}
+
+function writeConfig(config: Record<string, unknown>, file: string): void {
 	const directory = path.dirname(file);
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const temporary = `${file}.${process.pid}.tmp`;

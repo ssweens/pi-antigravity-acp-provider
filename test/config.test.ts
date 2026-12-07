@@ -173,3 +173,31 @@ describe("permission configuration", () => {
 		expect(fs.existsSync(path.join(source, "sessions.json"))).toBe(true);
 	});
 });
+
+describe("scoped configuration writes", () => {
+	it("a save changes one setting and keeps every other key, known or not", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-scoped-"));
+		try {
+			const file = path.join(directory, "config.json");
+			fs.writeFileSync(file, JSON.stringify({ toolActivity: "bogus", laterKey: { keep: true } }));
+			savePermissionMode("default", file);
+			expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ toolActivity: "bogus", laterKey: { keep: true }, permissions: "default" });
+		} finally {
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a file that cannot be read and leaves it untouched", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-corrupt-"));
+		try {
+			const file = path.join(directory, "config.json");
+			for (const text of ['{"permissions": ', "[1]"]) {
+				fs.writeFileSync(file, text);
+				expect(() => saveToolActivityMode("full", file)).toThrow(/it was not overwritten/);
+				expect(fs.readFileSync(file, "utf8")).toBe(text);
+			}
+		} finally {
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+});
