@@ -259,27 +259,20 @@ Empty successful responses should still emit `start`, an empty text block start/
 
 ## 8. Cancellation mapping
 
-In a session with a UI, an abort (Escape) does not cancel: the Pi stream ends as `aborted` and the ACP turn keeps running detached, because `session/cancel` makes agy kill the turn's subagents and background tasks. A message sent meanwhile is injected as a second `session/prompt`; agy answers the older prompt `end_turn` and continues the turn under the newer one. The procedure below applies to `/antigravity-acp stop`, to sessions without a UI, and to one-off requests.
-
-Abort procedure:
+An abort in Pi (Escape) and `/antigravity-acp stop` both cancel the ACP turn. Enter alone uses Pi's normal queue and does not cancel the turn.
 
 ```text
 AbortSignal fires
-  → mark turn aborting (mapper drops subsequent normal updates)
-  → cancel all pending permissions
-  → notify/request session/cancel
-  → wait cancelGrace
-  → if PromptResponse(cancelled), finalize aborted and keep process if healthy
-  → else abort SDK RPCs, close pipes, kill process group, mark binding dead
-  → finalize Pi error(reason: aborted)
+  → mark turn aborting and drop subsequent prompt updates
+  → cancel pending permissions and Pi tool requests
+  → send session/cancel
+  → end the Pi stream as aborted
+  → hold the binding queue until the old prompt settles
+  → if the prompt settles within 5 seconds, reuse a healthy worker
+  → otherwise close the worker before sending a new prompt
 ```
 
-Race handling:
-
-- If normal completion wins before abort is observed, complete normally.
-- If abort wins, no later `done` or delta is allowed.
-- A cancel RPC `method not found` immediately triggers teardown fallback.
-- A child exit settles every request and stream exactly once.
+A new prompt never joins the cancelled turn. If normal completion wins before abort is observed, the turn completes normally.
 
 ## 9. Error classification
 

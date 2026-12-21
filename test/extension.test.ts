@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AntigravityAcpError } from "../src/acp/errors.js";
 import { parseUsageQuota } from "../src/acp/usage-quota.js";
-import { QUOTA_REQUEST_CHANNEL, QUESTION_TOOL_NAME, REJOIN_MESSAGE_TYPE, REJOIN_TEXT } from "../src/constants.js";
+import { QUOTA_REQUEST_CHANNEL, QUESTION_TOOL_NAME } from "../src/constants.js";
 import { PERMISSION_TOOL_NAME } from "../src/runtime.js";
 import {
 	createFakeContext,
@@ -367,99 +367,65 @@ describe("live quota", () => {
 });
 
 // Synthetic ACP processes only: no Google account or real agent actions.
-describe("steering and detaching through the extension", () => {
-	const WAIT = { timeout: 15_000, interval: 20 };
-	const calls = (method: string) => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
-		.map((line) => JSON.parse(line) as { method: string }).filter((entry) => entry.method === method);
-	/** Starts a turn that outlives its request and waits for its first output. */
-	async function startBackground(sessionId: string, prompt: string, signal?: AbortSignal) {
+describe("cancelling through the extension", () => {
+	const turns = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+		.map((line) => JSON.parse(line) as { method: string; prompt?: unknown })
+		.filter(({ method }) => method === "session/prompt" || method === "session/cancel");
+
+	async function startBackground(sessionId: string, signal?: AbortSignal, prompt = "background work") {
 		const provider = registry.get("antigravity-acp")!;
 		const events = provider.streamSimple(model, normalizeContext({ messages: [user(prompt)] }),
 			{ sessionId, apiKey: "test-key", ...(signal ? { signal } : {}) });
-		const iterator = events[Symbol.asyncIterator]();
-		for (;;) {
-			const next = await iterator.next();
-			if (next.done) throw new Error(`turn ended before streaming: ${(await events.result()).errorMessage}`);
-			if (next.value.type === "text_delta") break;
+		for await (const event of events) {
+			if (event.type === "text_delta") return { result: events.result() };
 		}
-		return { result: events.result() };
+		throw new Error(`turn ended before streaming: ${(await events.result()).errorMessage}`);
 	}
 
-	it("ends the slice for a steer once Pi has queued it", async () => {
-		const { pi, ctx } = await load("steer");
-		const { result } = await startBackground("steer", "background work");
-		let settled = false;
-		void result.then(() => { settled = true; });
-		// A follow-up waits for the turn to end by design.
+	it("leaves Enter queued until Pi delivers it", async () => {
+		const { pi, ctx } = await load("queue");
+		const prompt = "background work 600ms";
+		const { result } = await startBackground("queue", undefined, prompt);
 		ctx.hasPendingMessages.mockReturnValue(true);
-		await pi.emit("input", { text: "later", source: "interactive", streamingBehavior: "followUp" }, ctx);
-		await new Promise((resolve) => setTimeout(resolve, 150));
-		expect(settled).toBe(false);
-		ctx.hasPendingMessages.mockReturnValue(false);
-		await pi.emit("input", { text: "finish now", source: "interactive", streamingBehavior: "steer" }, ctx);
-		// The handler runs before Pi queues the message; nothing ends until it is queued.
-		await new Promise((resolve) => setTimeout(resolve, 150));
-		expect(settled).toBe(false);
-		ctx.hasPendingMessages.mockReturnValue(true);
-		const slice = await result;
-		expect(slice.stopReason).toBe("stop");
+		await pi.emit("input", { text: "queued message", source: "interactive", streamingBehavior: "steer" }, ctx);
+		const first = await result;
+		expect(first.content).toEqual([{ type: "text", text: "started background done" }]);
+		expect(turns()).toHaveLength(1);
 
-		const final = await stream([user("background work"), slice, user("finish now", 2)], "steer");
-		expect(final.content).toEqual([{ type: "text", text: "[steer: finish now]background done" }]);
-		expect(calls("session/cancel")).toHaveLength(0);
+		const next = await stream([user(prompt), first, user("queued message", 2)], "queue");
+		expect(next.content.filter((block) => block.type === "text")).toEqual([{ type: "text", text: "Hello" }]);
+		expect(turns()[1]?.prompt).toEqual([{ type: "text", text: "queued message" }]);
 	});
 
-	it("leaves other providers' steers alone", async () => {
-		const { pi, ctx } = await load("other");
-		const { result } = await startBackground("other", "background work");
-		ctx.model.provider = "anthropic";
-		ctx.hasPendingMessages.mockReturnValue(true);
-		await pi.emit("input", { text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
-		await new Promise((resolve) => setTimeout(resolve, 150));
-		expect((await (await sharedRuntime()).snapshot()).processes[0]?.turn).toBe("attached");
-		await pi.commands.get("antigravity-acp")!.handler("stop", ctx as never);
-		expect((await result).stopReason).toBe("aborted");
-	});
-
-	it("detaches on Escape, reports the running turn, and brings its reply back", async () => {
-		const { pi, ctx } = await load("detach");
+	it("cancels on Escape in the UI and sends the correction as a new prompt", async () => {
+		const { pi, ctx } = await load("cancel");
 		await pi.emit("session_start", { reason: "startup" }, ctx);
 		const controller = new AbortController();
-		const { result } = await startBackground("detach", "background work 600ms", controller.signal);
+		const { result } = await startBackground("cancel", controller.signal);
 		controller.abort();
 		const aborted = await result;
 		expect(aborted.stopReason).toBe("aborted");
 		await pi.emit("agent_settled", { aborted: true }, ctx);
-		expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("antigravity-acp", "agy: turn running in background");
-		expect(ctx.ui.notify.mock.calls.at(-1)?.[0]).toContain("/antigravity-acp stop");
 
-		await vi.waitFor(() => expect(pi.sendMessage).toHaveBeenCalledTimes(1), WAIT);
-		expect(pi.sendMessage).toHaveBeenCalledWith(
-			{ customType: REJOIN_MESSAGE_TYPE, content: REJOIN_TEXT, display: false }, { triggerTurn: true });
-		expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("antigravity-acp", undefined);
-		expect(calls("session/cancel")).toHaveLength(0);
-
-		const replay = await stream([user("background work 600ms"), aborted, user(REJOIN_TEXT, 2)], "detach");
-		expect(replay.content).toEqual([{ type: "text", text: "background done" }]);
-		expect(calls("session/prompt")).toHaveLength(1);
+		const next = await stream([user("background work"), aborted, user("finish now", 2)], "cancel");
+		expect(next.content.filter((block) => block.type === "text")).toEqual([{ type: "text", text: "Hello" }]);
+		expect(turns().map(({ method }) => method)).toEqual(["session/prompt", "session/cancel", "session/prompt"]);
+		expect(turns()[2]?.prompt).toEqual([{ type: "text", text: "finish now" }]);
+		expect(connections).toHaveLength(1);
+		expect(pi.sendMessage).not.toHaveBeenCalled();
 	});
 
-	it("stops a detached turn with the stop command", async () => {
+	it("also cancels an active turn from the stop command", async () => {
 		const { pi, ctx } = await load("stop");
-		await pi.emit("session_start", { reason: "startup" }, ctx);
 		const command = pi.commands.get("antigravity-acp")!;
 		await command.handler("stop", ctx as never);
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["No Antigravity turn is running in this session.", "info"]);
 
-		const controller = new AbortController();
-		const { result } = await startBackground("stop", "background work", controller.signal);
-		controller.abort();
-		await result;
-		await pi.emit("agent_settled", { aborted: true }, ctx);
+		const { result } = await startBackground("stop");
 		await command.handler("stop", ctx as never);
-		expect(calls("session/cancel")).toHaveLength(1);
+		expect((await result).stopReason).toBe("aborted");
+		expect(turns().map(({ method }) => method)).toEqual(["session/prompt", "session/cancel"]);
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Antigravity turn stopped.", "info"]);
-		expect(pi.sendMessage).not.toHaveBeenCalled();
 		expect((await (await sharedRuntime()).snapshot()).processes[0]).toMatchObject({ alive: true, turn: "idle" });
 	});
 });
@@ -478,7 +444,7 @@ describe("shared runtime across code changes", () => {
 		const stale = { runtime: { quota: vi.fn(), close: vi.fn(async () => undefined) }, provider: { id: "antigravity-acp" }, refs: 0, version: PACKAGE_VERSION };
 		(globalThis as Record<symbol, unknown>)[key] = stale;
 		const { pi } = await load("reloaded");
-		expect(pi.handlers.get("input")).toHaveLength(1);
+		expect(pi.handlers.get("agent_settled")).toHaveLength(1);
 		expect(pi.providers[0]).not.toBe(stale.provider);
 		expect(stale.runtime.close).toHaveBeenCalledTimes(1);
 	});

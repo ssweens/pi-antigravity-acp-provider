@@ -45,8 +45,19 @@ for await (const line of rl) {
 		}
 		if (message.method === "session/cancel" && backgroundPromptId !== undefined) {
 			clearTimeout(backgroundTimer);
-			send({ jsonrpc: "2.0", id: backgroundPromptId, result: { stopReason: "cancelled" } });
-			backgroundPromptId = undefined;
+			const cancelled = backgroundPromptId;
+			const delay = Number(process.env.FAKE_CANCEL_DELAY_MS ?? 0);
+			const confirm = () => {
+				if (backgroundPromptId !== cancelled) return;
+				if (delay) send({ jsonrpc: "2.0", method: "session/update", params: {
+					sessionId: message.params.sessionId,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "late cancelled output" } },
+				} });
+				backgroundPromptId = undefined;
+				send({ jsonrpc: "2.0", id: cancelled, result: { stopReason: "cancelled" } });
+			};
+			if (delay) setTimeout(confirm, delay);
+			else confirm();
 		}
 		if (message.method === "session/cancel" && hangingPromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: hangingPromptId, result: { stopReason: "cancelled" } });

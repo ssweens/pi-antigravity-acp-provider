@@ -163,19 +163,11 @@ There is no CI. Run `npm run check` (typecheck and unit tests) before landing; l
 
 ### Steering, Escape and stop
 
-Antigravity runs its own tools and subagents inside one ACP prompt, which Pi sees as one response. The provider keeps that work alive when you interrupt it:
+- **Enter while Antigravity is running:** Pi queues your message. Pi delivers it when the current response ends or at its next tool boundary. Antigravity's own tools run inside the response and do not create a Pi tool boundary.
+- **Escape, then Enter:** Escape stops the response in Pi and cancels the Antigravity turn, including its native subagents and background tasks. Your next message starts a new turn as soon as Antigravity confirms the cancellation.
+- **`/antigravity-acp stop`:** cancels the same turn explicitly.
 
-- **Steer (Enter while a turn runs):** the provider ends the current Pi response and sends your message into the running Antigravity turn as a second prompt. Antigravity does not cancel anything: running commands and subagents continue, and the reply resumes in a new Pi response. A follow-up (queued until the turn ends) still waits.
-- **Escape:** Pi detaches and the Antigravity turn keeps running. The footer shows `agy: turn running in background`. Your next message goes into that turn, together with the output Pi missed. If the turn ends first, its reply appears as a new response.
-- **`/antigravity-acp stop`:** cancels the running turn. Antigravity also kills that turn's subagents and background tasks; the ACP process and session stay warm. The process is closed only if Antigravity does not confirm the cancel within 5 seconds.
-
-Limits:
-
-- While Pi is detached, Pi tools and permission prompts are unavailable to the turn: calls to them fail with an explanation and permission requests are denied. Antigravity's built-in tools keep working.
-- Output produced while detached is kept in memory, the newest 200,000 characters, and is lost if Pi exits.
-- Sessions without a UI (print and JSON modes, and child agents loaded without this extension) cancel on abort as before, because nothing could report on or stop a detached turn.
-- Changing models or permission mode while a turn is detached stops that turn.
-- `doctor` shows each binding's `turn` as `idle`, `attached` or `detached`.
+If Antigravity doesn't confirm the cancellation within 5 seconds, the provider closes the worker. The next message uses a replacement worker.
 
 ### Subagents
 

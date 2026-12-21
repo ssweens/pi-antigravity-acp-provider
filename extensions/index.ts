@@ -1,7 +1,6 @@
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
-	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -31,10 +30,7 @@ import {
 	PACKAGE_VERSION,
 	QUOTA_REQUEST_CHANNEL,
 	QUESTION_TOOL_NAME,
-	REJOIN_MESSAGE_TYPE,
-	REJOIN_TEXT,
 } from "../src/constants.js";
-import { PROVIDER_ID } from "../src/models.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import {
 	PERMISSION_RESULT_KIND,
@@ -54,10 +50,6 @@ export type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 const CLAIMED_QUOTA_REQUESTS = Symbol.for("pi-antigravity-acp:quota-requests");
 const claimSlots = globalThis as unknown as Record<symbol, WeakSet<object> | undefined>;
 const claimedQuotaRequests = (claimSlots[CLAIMED_QUOTA_REQUESTS] ??= new WeakSet());
-
-const STATUS_KEY = "antigravity-acp";
-const STEER_POLL_MS = 25;
-const STEER_QUEUE_WAIT_MS = 3_000;
 
 export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	registerAntigravityAcp(pi);
@@ -137,78 +129,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		},
 	});
 
-	// A turn that Pi detached from (Escape) keeps running in agy. These hooks let a steer into a
-	// running turn, show that a turn is still running, and bring its result back once it ends.
-	let session: ExtensionContext | undefined;
-	let steerPoll: ReturnType<typeof setTimeout> | undefined;
-	const sessionId = () => session?.sessionManager.getSessionId();
-	const setStatus = (text: string | undefined) => {
-		if (session?.hasUI) session.ui.setStatus(STATUS_KEY, text);
-	};
-	const showBackgroundOutput = () => {
-		if (!session?.isIdle()) return false;
-		if (session.model?.provider === PROVIDER_ID) {
-			// The provider answers this request itself with the buffered output; agy is not prompted.
-			pi.sendMessage({ customType: REJOIN_MESSAGE_TYPE, content: REJOIN_TEXT, display: false }, { triggerTurn: true });
-			return true;
-		}
-		// Another model is selected, so no Antigravity request can carry the reply: record it as is.
-		const output = runtime.takeBackgroundOutput(session.sessionManager.getSessionId());
-		if (output.trim()) pi.sendMessage({ customType: REJOIN_MESSAGE_TYPE, content: `Antigravity background turn result:\n\n${output}`, display: true });
-		return true;
-	};
-	const unsubscribeBackground = runtime.onBackgroundTurnEnd((event) => {
-		if (!session || event.piSessionId !== sessionId()) return;
-		setStatus(undefined);
-		if (event.error) session.ui.notify(`Antigravity background turn failed: ${event.error}`, "error");
-		else if (event.stopped) session.ui.notify("Antigravity turn stopped.", "info");
-		// A turn that ended between two stream slices is picked up by the request Pi is about to send.
-		if (!event.detached) return;
-		if (event.hasOutput && !showBackgroundOutput()) {
-			session.ui.notify("The Antigravity background turn finished; its reply opens your next Antigravity response.", "info");
-		} else if (!event.hasOutput && !event.error && !event.stopped) {
-			session.ui.notify("The Antigravity background turn finished without further output.", "info");
-		}
-	});
-
-	pi.on("input", (event, ctx) => {
-		// Pi only delivers a steer once the provider stream ends, and a turn running agy's own
-		// tools or subagents does not end. End the slice instead; agy keeps working and takes
-		// the steer as a prompt into the same turn.
-		if (event.streamingBehavior !== "steer" || ctx.model?.provider !== PROVIDER_ID) return;
-		const id = ctx.sessionManager.getSessionId();
-		clearTimeout(steerPoll);
-		const deadline = Date.now() + STEER_QUEUE_WAIT_MS;
-		// This handler runs before Pi queues the message, and the steer can land between two
-		// slices: yield only once it is queued and a slice is streaming.
-		const poll = () => {
-			steerPoll = undefined;
-			try {
-				if (ctx.hasPendingMessages() && runtime.yieldForSteer(id)) return;
-			} catch {
-				return; // The session was replaced; its context is no longer usable.
-			}
-			if (Date.now() < deadline) steerPoll = setTimeout(poll, STEER_POLL_MS);
-		};
-		steerPoll = setTimeout(poll, STEER_POLL_MS);
-	});
-
-	pi.on("agent_settled", (event, ctx) => {
-		session = ctx;
-		const id = ctx.sessionManager.getSessionId();
-		const state = runtime.settle(id);
-		if (state === "running") {
-			setStatus("agy: turn running in background");
-			if (event.aborted) {
-				ctx.ui.notify(
-					"Detached from the Antigravity turn; it keeps running. Send a message to steer it, or /antigravity-acp stop to cancel it (this also stops its subagents).",
-					"info",
-				);
-			}
-			return;
-		}
-		setStatus(undefined);
-		if (state === "output") showBackgroundOutput();
+	pi.on("agent_settled", (_event, ctx) => {
+		// A terminating Pi tool can end the run without a continuation or a stream abort.
+		// Stop any leftover ACP turn without delaying Pi's next input.
+		void runtime.stopSession(ctx.sessionManager.getSessionId()).catch(() => undefined);
 	});
 
 	const commandDefinition = {
@@ -218,7 +142,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const command = args.trim() || "doctor";
 			if (command === "stop") {
 				const stopped = await runtime.stopSession(ctx.sessionManager.getSessionId());
-				if (!stopped) ctx.ui.notify("No Antigravity turn is running in this session.", "info");
+				ctx.ui.notify(stopped ? "Antigravity turn stopped." : "No Antigravity turn is running in this session.", "info");
 				return;
 			}
 			if (command === "setup") {
@@ -377,9 +301,6 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		session = ctx;
-		// Detaching needs this instance to report on the turn and to stop it; headless runs cancel.
-		runtime.setDetachOnAbort(ctx.sessionManager.getSessionId(), ctx.hasUI);
 		if (loadConfig().runtimeUpdates !== "notify") return;
 		if (inspectRuntimeSetup().launch?.kind === "agy-cli") return;
 		try {
@@ -404,10 +325,6 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		unsubscribeQuota();
-		unsubscribeBackground();
-		clearTimeout(steerPoll);
-		setStatus(undefined);
-		session = undefined;
 		await runtime.closeSession(ctx.sessionManager.getSessionId());
 		await releaseSharedRuntime(shared, event.reason);
 	});

@@ -44,7 +44,6 @@ import {
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
 	QUESTION_TOOL_NAME,
-	REJOIN_TEXT,
 } from "./constants.js";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
 import { mapSessionUpdate } from "./acp/events.js";
@@ -88,16 +87,6 @@ interface PendingPiTool {
 /** Output produced while no Pi stream was attached to the running ACP turn. */
 type Backlog = Array<{ thinking: boolean; text: string }>;
 
-export interface BackgroundTurnEnd {
-	piSessionId: string;
-	/** The turn produced reply text that no Pi stream has shown yet. */
-	hasOutput: boolean;
-	/** The user had detached from the turn (Escape) rather than merely being between requests. */
-	detached: boolean;
-	stopped: boolean;
-	error?: string;
-}
-
 interface Binding {
 	key: string;
 	cwd: string;
@@ -125,12 +114,8 @@ interface Binding {
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
-	/** The owner stopped accepting injected prompts and is finishing the turn. */
-	turnSettling: boolean;
 	/** A prompt injected into the running turn; agy ends the older prompt and answers this one. */
 	nextPrompt: Promise<PromptResponse> | undefined;
-	/** Pi stopped listening (Escape) while the ACP turn keeps running. */
-	detached: boolean;
 	backlog: Backlog;
 	/** Requests from agy that arrived between two Pi stream slices and wait for the next one. */
 	writerWaiters: Array<() => void>;
@@ -199,9 +184,6 @@ export class AntigravityRuntime {
 	private readonly questions = new Map<string, QuestionForm>();
 	/** Output of turns that ended with no Pi stream attached, by binding key. */
 	private readonly replays = new Map<string, Backlog>();
-	private readonly backgroundListeners = new Set<(event: BackgroundTurnEnd) => void>();
-	/** Pi sessions with an extension instance able to report on and stop a detached turn. */
-	private readonly detachable = new Set<string>();
 	private readonly resolvedBindings = new Set<Binding>();
 	private readonly bindingPromises = new WeakMap<Binding, Promise<Binding>>();
 	private disposed = false;
@@ -530,53 +512,6 @@ export class AntigravityRuntime {
 		return form ? structuredClone(form) : undefined;
 	}
 
-	/**
-	 * With detach enabled, aborting a Pi stream (Escape) leaves the session's ACP turn running.
-	 * Sessions without it, such as headless children, cancel the turn as before.
-	 */
-	setDetachOnAbort(piSessionId: string, enabled: boolean): void {
-		if (enabled) this.detachable.add(piSessionId);
-		else this.detachable.delete(piSessionId);
-	}
-
-	onBackgroundTurnEnd(listener: (event: BackgroundTurnEnd) => void): () => void {
-		this.backgroundListeners.add(listener);
-		return () => this.backgroundListeners.delete(listener);
-	}
-
-	/**
-	 * Ends the current Pi stream slice so Pi sends its queued steer; the ACP turn keeps running.
-	 * False when no turn is streaming to Pi or it is parked on a Pi tool, which is a boundary already.
-	 */
-	yieldForSteer(piSessionId: string): boolean {
-		const binding = this.resolved(`sid:${piSessionId}`);
-		if (!binding || !this.yieldable(binding)) return false;
-		const writer = binding.writer!;
-		writer.done("stop");
-		this.commitProgress(binding, writer.message);
-		return true;
-	}
-
-	/** Called once Pi is idle: reports what the session's ACP turn left behind. */
-	settle(piSessionId: string): "running" | "output" | "idle" {
-		const key = `sid:${piSessionId}`;
-		const binding = this.resolved(key);
-		if (binding?.turnCompletion && !binding.turnSettling) {
-			// Pi went idle without aborting (a terminating tool, for one): nothing will answer parked requests.
-			this.detach(binding);
-			return "running";
-		}
-		return hasText(this.replays.get(key)) ? "output" : "idle";
-	}
-
-	/** Removes and returns reply text left by a background turn. */
-	takeBackgroundOutput(piSessionId: string): string {
-		const key = `sid:${piSessionId}`;
-		const replay = this.replays.get(key) ?? [];
-		this.replays.delete(key);
-		return replay.filter((entry) => !entry.thinking).map((entry) => entry.text).join("");
-	}
-
 	/** Cancels the session's running ACP turn. agy also kills that turn's subagents and background tasks. */
 	async stopSession(piSessionId: string): Promise<boolean> {
 		const binding = this.resolved(`sid:${piSessionId}`);
@@ -588,8 +523,14 @@ export class AntigravityRuntime {
 	private async stopTurn(binding: Binding): Promise<void> {
 		const completion = binding.turnCompletion;
 		if (!completion) return;
+		if (binding.abortRequested) return completion;
 		abortTurn(binding);
 		void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+		// Release Pi now. The binding queue still waits for the old ACP prompt to settle.
+		if (binding.writer) {
+			binding.writer.fail(abortError(), true);
+			this.commitProgress(binding, binding.writer.message);
+		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const settled = await Promise.race([completion.then(() => true), new Promise<boolean>((resolve) => {
 			timer = setTimeout(() => resolve(false), CANCEL_GRACE_MS);
@@ -646,13 +587,14 @@ export class AntigravityRuntime {
 		this.bumpSessionEpoch(key);
 		this.queues.delete(key);
 		this.replays.delete(key);
-		this.detachable.delete(piSessionId);
 		const binding = await this.bindings.get(key)?.catch(() => undefined);
 		if (!binding) return;
 		const completion = binding.turnCompletion;
 		if (completion) {
-			abortTurn(binding);
-			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+			if (!binding.abortRequested) {
+				abortTurn(binding);
+				void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+			}
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			await Promise.race([completion, new Promise<void>((resolve) => {
 				timer = setTimeout(resolve, 1_500);
@@ -697,14 +639,12 @@ export class AntigravityRuntime {
 		const epoch = this.bindingEpoch;
 		// One-off requests (e.g. compaction summaries) never keep or save a session.
 		const persistent = Boolean(options.sessionId) && options.cacheRetention !== "none";
-		const detachOnAbort = persistent && this.detachable.has(options.sessionId!);
 		const key = persistent
 			? `sid:${options.sessionId}`
 			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
 		const sessionEpoch = this.sessionEpoch(key);
 		this.retainBusyKey(key);
 		try {
-			if (persistent && this.serveReplay(key, context, writer)) return;
 			if (this.ensureAgent) await ensureAntigravityAcpReady();
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -746,6 +686,10 @@ export class AntigravityRuntime {
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 				} else {
+					if (options.signal?.aborted) {
+						void this.stopTurn(binding).catch(() => undefined);
+						throw abortError();
+					}
 					this.attachWriter(binding, writer);
 					this.touchBinding(binding);
 					this.noteContinuationInstructions(binding, context);
@@ -781,7 +725,7 @@ export class AntigravityRuntime {
 						}
 					}
 					if (steer) this.injectPrompt(binding, steer);
-					await this.awaitContinuation(binding, options.signal, detachOnAbort);
+					await this.awaitContinuation(binding, options.signal);
 					if (!writer.finished) {
 						writer.fail(
 							new AntigravityAcpError("protocol", permission
@@ -794,32 +738,6 @@ export class AntigravityRuntime {
 				}
 			}
 
-			// agy takes a prompt mid-turn without interrupting running tools or subagents. Use that
-			// for a steer, or for a new request while the turn runs detached, instead of queueing
-			// behind the turn. A turn still streaming to another request keeps its queue order.
-			if (binding.turnCompletion && !binding.turnSettling && !liveWriter(binding) && !isConnectionDead(binding.connection)) {
-				const join = this.joinTurn(binding, context);
-				if (join) {
-					this.attachWriter(binding, writer);
-					this.touchBinding(binding);
-					this.noteContinuationInstructions(binding, context);
-					binding.pendingContextCount = context.messages.length;
-					binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-					if (join.prompt) this.injectPrompt(binding, join.prompt);
-					await this.awaitContinuation(binding, options.signal, detachOnAbort);
-					if (!writer.finished) {
-						writer.fail(
-							new AntigravityAcpError("protocol", "Antigravity ACP steered turn ended without completing the response"),
-							options.signal?.aborted === true,
-						);
-					}
-					return;
-				}
-				// Pi's history no longer matches what this turn was given, so the session must be
-				// rebuilt. A turn nothing is listening to would only hold this request up.
-				await this.stopTurn(binding);
-			}
-
 			const previous = this.queues.get(key) ?? Promise.resolve();
 			let release!: () => void;
 			const queue = new Promise<void>((resolve) => { release = resolve; });
@@ -828,10 +746,6 @@ export class AntigravityRuntime {
 
 			let completeTurn: (() => void) | undefined;
 			let onTurnAbort: (() => void) | undefined;
-			// The turn ended while no Pi stream was attached to receive its result.
-			let background = false;
-			let backgroundEnd: BackgroundTurnEnd | undefined;
-			let turnError: unknown;
 			try {
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -852,8 +766,7 @@ export class AntigravityRuntime {
 				this.attachWriter(binding, writer);
 				if (binding.modelId !== acpModelId) {
 					try {
-						// An abort signal here would close the warm process mid-switch; honor it afterwards.
-						await binding.connection.setModel(binding.session.sessionId, acpModelId, detachOnAbort ? undefined : options.signal);
+						await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 						binding.modelId = acpModelId;
 					} catch (error) {
 						// A split selection can change the base before effort fails. Neither
@@ -888,7 +801,6 @@ export class AntigravityRuntime {
 					await this.dropBinding(key, binding, false);
 					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
 				}
-				// Escape before the prompt is sent ends the request; only a running turn can be detached.
 				if (options.signal?.aborted) throw abortError();
 				binding.instructionsFingerprint = instructionFingerprint(context);
 				binding.needsReconstruction = false;
@@ -899,19 +811,13 @@ export class AntigravityRuntime {
 				binding.turnCompletion = new Promise<void>((resolve) => {
 					completeTurn = resolve;
 				});
-				binding.turnSettling = false;
 				this.touchBinding(binding);
 				if (options.signal) {
 					const promptBinding = binding;
-					// Escape detaches Pi and leaves the turn, its subagents and its process running:
-					// `session/cancel` would make agy kill them. Sessions nothing can stop later cancel.
-					onTurnAbort = () => detachOnAbort ? this.detach(promptBinding) : abortTurn(promptBinding);
+					onTurnAbort = () => { void this.stopTurn(promptBinding).catch(() => undefined); };
 					options.signal.addEventListener("abort", onTurnAbort, { once: true });
 				}
-				let response = await binding.connection.prompt(
-					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
-					detachOnAbort ? undefined : options.signal,
-				);
+				let response = await binding.connection.prompt({ sessionId: binding.session.sessionId, prompt: parts.prompt });
 				// agy answers a prompt `end_turn` as soon as a newer one is injected; the turn's real
 				// result is the newest prompt's response.
 				for (let next = binding.nextPrompt; next; next = binding.nextPrompt) {
@@ -919,7 +825,6 @@ export class AntigravityRuntime {
 					this.metrics.record(response, usageFromPrompt(response, model));
 					response = await next;
 				}
-				binding.turnSettling = true;
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				if (binding.abortRequested) throw abortError();
 				const usage = usageFromPrompt(response, model);
@@ -930,7 +835,7 @@ export class AntigravityRuntime {
 					// which continues from the last slice Pi received.
 					if (response.stopReason === "cancelled") throw abortError();
 					this.commitProgress(binding, (binding.writer ?? writer).message);
-					background = true;
+					if (persistent && binding.backlog.length > 0) this.replays.set(key, binding.backlog);
 					return;
 				}
 				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
@@ -980,9 +885,6 @@ export class AntigravityRuntime {
 						activeWriter.done("stop");
 				}
 			} catch (error) {
-				binding.turnSettling = true;
-				turnError = error;
-				background = completeTurn !== undefined && !liveWriter(binding);
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
@@ -996,22 +898,14 @@ export class AntigravityRuntime {
 				// ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
 				cancelPermission(binding);
 				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
-				if (background) backgroundEnd = this.endBackgroundTurn(binding, turnError);
 				completeTurn?.();
 				binding.turnCompletion = undefined;
-				binding.turnSettling = false;
 				binding.nextPrompt = undefined;
-				binding.detached = false;
 				binding.backlog = [];
 				releaseWriterWaiters(binding);
 				binding.abortRequested = false;
 				binding.writer = undefined;
 				this.touchBinding(binding);
-				if (backgroundEnd) {
-					for (const listener of this.backgroundListeners) {
-						try { listener(backgroundEnd); } catch { /* A listener must not break turn cleanup. */ }
-					}
-				}
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
 				if (!persistent) await this.dropBinding(key, binding);
@@ -1022,47 +916,18 @@ export class AntigravityRuntime {
 		}
 	}
 
-	private async awaitContinuation(binding: Binding, signal?: AbortSignal, detachOnAbort = false): Promise<void> {
+	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
 		const completion = binding.turnCompletion;
 		if (!completion) throw new AntigravityAcpError("protocol", "Antigravity prompt ended before Pi could continue");
-		if (!signal) {
-			await completion;
-			return;
-		}
-		if (detachOnAbort) {
-			// The stream ends here; the turn itself is left to finish in the background.
-			let detached!: () => void;
-			const aborted = new Promise<void>((resolve) => { detached = resolve; });
-			const abort = () => {
-				if (binding.turnCompletion === completion) this.detach(binding);
-				detached();
-			};
-			if (signal.aborted) abort();
-			else signal.addEventListener("abort", abort, { once: true });
-			try {
-				await Promise.race([completion, aborted]);
-			} finally {
-				signal.removeEventListener("abort", abort);
-			}
-			return;
-		}
-		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const abort = () => {
-			if (binding.turnCompletion !== completion || binding.abortRequested) return;
-			abortTurn(binding);
-			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
-			killTimer = setTimeout(() => {
-				if (binding.turnCompletion === completion) void binding.connection.close();
-			}, CANCEL_GRACE_MS);
-			killTimer.unref?.();
+			if (binding.turnCompletion === completion) void this.stopTurn(binding).catch(() => undefined);
 		};
-		if (signal.aborted) abort();
-		else signal.addEventListener("abort", abort, { once: true });
+		if (signal?.aborted) abort();
+		else signal?.addEventListener("abort", abort, { once: true });
 		try {
 			await completion;
 		} finally {
-			signal.removeEventListener("abort", abort);
-			if (killTimer) clearTimeout(killTimer);
+			signal?.removeEventListener("abort", abort);
 		}
 	}
 
@@ -1071,14 +936,8 @@ export class AntigravityRuntime {
 		return undefined;
 	}
 
-	private yieldable(binding: Binding): boolean {
-		return binding.turnCompletion !== undefined && !binding.turnSettling && liveWriter(binding) !== undefined &&
-			!binding.permission && binding.pendingTools.size === 0 && !binding.abortRequested;
-	}
-
 	private attachWriter(binding: Binding, writer: PiEventWriter): void {
 		binding.writer = writer;
-		binding.detached = false;
 		const replay = this.replays.get(binding.key);
 		this.replays.delete(binding.key);
 		for (const entry of [...(replay ?? []), ...binding.backlog]) {
@@ -1089,78 +948,11 @@ export class AntigravityRuntime {
 		releaseWriterWaiters(binding);
 	}
 
-	/** Pi stopped listening. Requests parked on Pi can no longer be answered; agy is told so and carries on. */
-	private detach(binding: Binding): void {
-		cancelPermission(binding);
-		cancelPiTools(binding, "Pi detached from this turn before returning the tool result");
-		binding.detached = true;
-		releaseWriterWaiters(binding);
-		const writer = binding.writer;
-		if (!writer) return;
-		if (!writer.finished) writer.fail(abortError(), true);
-		// The next request continues from this slice, whether it was cut here or had already ended.
-		this.commitProgress(binding, writer.message);
-	}
-
 	private injectPrompt(binding: Binding, prompt: ContentBlock[]): void {
 		const next = binding.connection.prompt({ sessionId: binding.session.sessionId, prompt });
 		// The owner of the turn awaits it; a failure before then must not go unhandled.
 		void next.catch(() => undefined);
 		binding.nextPrompt = next;
-	}
-
-	/**
-	 * How a new request joins the running turn: with a prompt carrying the user input the turn
-	 * has not seen, or by listening only. Undefined when the warm history no longer matches.
-	 */
-	private joinTurn(binding: Binding, context: Context): { prompt?: ContentBlock[] } | undefined {
-		const seen = binding.messageCount;
-		if (binding.needsReconstruction || context.messages.length < seen ||
-			messagesFingerprint(context.messages.slice(0, seen)) !== binding.historyFingerprint) return undefined;
-		const expected = context.messages[seen];
-		const unseenStart = expected?.role === "assistant" && binding.expectedAssistantFingerprint === messageFingerprint(expected)
-			? seen + 1 : seen;
-		if (!context.messages.slice(unseenStart).some((message) => message.role === "user")) return {};
-		return { prompt: adaptPromptToCapabilities(buildPromptParts(context, false, unseenStart, true), binding.initialize).prompt };
-	}
-
-	/** Answers the extension's rejoin request with the output a background turn left behind. */
-	private serveReplay(key: string, context: Context, writer: PiEventWriter): boolean {
-		const replay = this.replays.get(key);
-		const last = context.messages.at(-1);
-		if (!replay || last?.role !== "user" || userText(last.content) !== REJOIN_TEXT) return false;
-		this.replays.delete(key);
-		for (const entry of replay) {
-			if (entry.thinking) writer.thinking(entry.text);
-			else writer.text(entry.text);
-		}
-		writer.done("stop");
-		const binding = this.resolved(key);
-		// agy already holds this output; record it and the rejoin request as seen.
-		if (binding && !binding.turnCompletion && context.messages.length > binding.messageCount &&
-			messagesFingerprint(context.messages.slice(0, binding.messageCount)) === binding.historyFingerprint) {
-			binding.messageCount = context.messages.length;
-			binding.historyFingerprint = messagesFingerprint(context.messages);
-			binding.expectedAssistantFingerprint = messageFingerprint(writer.message);
-			this.persistBinding(binding);
-		}
-		return true;
-	}
-
-	/** Keeps the output of a turn that ended with no Pi stream attached, for the next request to show. */
-	private endBackgroundTurn(binding: Binding, error: unknown): BackgroundTurnEnd | undefined {
-		if (!binding.piSessionId) return undefined;
-		const stopped = binding.abortRequested;
-		if (!stopped && binding.backlog.length > 0) {
-			this.replays.set(binding.key, [...(this.replays.get(binding.key) ?? []), ...binding.backlog]);
-		}
-		return {
-			piSessionId: binding.piSessionId,
-			hasOutput: hasText(this.replays.get(binding.key)),
-			detached: binding.detached,
-			stopped,
-			...(error !== undefined && !isAbort(error) ? { error: errorMessage(error) } : {}),
-		};
 	}
 
 	private findContinuationKey(context: Context): string | undefined {
@@ -1322,9 +1114,7 @@ export class AntigravityRuntime {
 				toolFingerprint: piToolFingerprint(tools),
 				omittedTools,
 				turnCompletion: undefined,
-				turnSettling: false,
 				nextPrompt: undefined,
-				detached: false,
 				backlog: [],
 				writerWaiters: [],
 				abortRequested: false,
@@ -1380,7 +1170,7 @@ export class AntigravityRuntime {
 
 	/** A request from agy that lands between two Pi stream slices waits for the next slice. */
 	private async nextWriter(binding: Binding | undefined): Promise<void> {
-		if (!binding?.turnCompletion || binding.detached || binding.abortRequested || !binding.writer?.finished ||
+		if (!binding?.turnCompletion || binding.abortRequested || !binding.writer?.finished ||
 			binding.permission || binding.pendingTools.size > 0) return;
 		await new Promise<void>((resolve) => binding.writerWaiters.push(resolve));
 	}
@@ -1393,9 +1183,7 @@ export class AntigravityRuntime {
 		const batchWriter = binding?.writer;
 		if (!binding || !batchWriter || batchWriter.finished || binding.permission || binding.abortRequested) {
 			return Promise.resolve({
-				content: [{ type: "text", text: binding?.detached
-					? "The user detached Pi from this turn, so Pi tools are unavailable until they send another message. Continue with built-in tools or finish your reply."
-					: "Pi cannot accept this tool call in the current turn" }],
+				content: [{ type: "text", text: "Pi cannot accept this tool call in the current turn" }],
 				isError: true,
 			});
 		}
@@ -1480,9 +1268,9 @@ export class AntigravityRuntime {
 			void this.invalidateBinding(binding).catch(() => undefined);
 			return;
 		}
-		if (!binding.writer) return;
+		if (!binding.writer || binding.abortRequested) return;
 		const writer = liveWriter(binding);
-		// Between Pi stream slices, or while detached, a running turn's output waits for the next writer.
+		// Between Pi tool slices, a running turn's output waits for the next writer.
 		const emit = (text: string, thinking: boolean) => {
 			if (writer) {
 				if (thinking) writer.thinking(text);
@@ -1842,10 +1630,6 @@ function liveWriter(binding: Binding): PiEventWriter | undefined {
 	return binding.writer && !binding.writer.finished ? binding.writer : undefined;
 }
 
-function hasText(backlog: Backlog | undefined): boolean {
-	return backlog?.some((entry) => !entry.thinking && entry.text.trim() !== "") === true;
-}
-
 function bufferOutput(backlog: Backlog, text: string, thinking: boolean): void {
 	const last = backlog.at(-1);
 	if (last?.thinking === thinking) last.text += text;
@@ -1857,10 +1641,6 @@ function bufferOutput(backlog: Backlog, text: string, thinking: boolean): void {
 		if (first.text.length <= excess) { excess -= first.text.length; backlog.shift(); }
 		else { first.text = first.text.slice(excess); excess = 0; }
 	}
-}
-
-function userText(content: string | Array<{ type: string; text?: string }>): string {
-	return typeof content === "string" ? content : content.map((block) => block.type === "text" ? block.text ?? "" : "").join("");
 }
 
 function cancelPermission(binding: Binding): void {
