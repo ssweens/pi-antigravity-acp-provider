@@ -2,14 +2,14 @@
 
 ## Supported versions
 
-- Pi 1.5.x; both Pi development packages are pinned together to 1.5.2.
+- Pi 1.5.x; the Pi development packages are pinned together to 1.5.2.
 - Node.js 22.19.0 or newer. Node declarations track the 24.x line.
 - ACP SDK 2.6.0 / protocol 1 (not experimental ACP v2), using the full-v1 `/unstable` entrypoint for draft usage and session lifecycle fields. Both stable configuration selectors and older official Antigravity model APIs are supported and validated.
 - Host-provided Pi packages remain wildcard peers and are not bundled, following Pi's package contract. The README's compatibility statement defines tested support.
 
 ## Dependency updates
 
-There is no CI and no automated dependency updates. Update `pi-ai` and `pi-coding-agent` together to avoid mismatched versions.
+There is no CI and no automated dependency updates. Update `pi-ai`, `pi-coding-agent`, and `pi-tui` together to avoid mismatched versions.
 
 Before landing, run `npm run check` (typecheck and tests); for dependency changes also run `npm run test:packed` and `npm audit --audit-level=moderate`. Audit findings describe dependency advisories, not proof that the provider exposes every affected code path. Do not use `npm audit fix --force` as a substitute for compatibility work.
 

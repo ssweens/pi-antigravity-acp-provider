@@ -117,14 +117,14 @@ describe("PiEventWriter", () => {
 });
 
 describe("mapSessionUpdate tool activity", () => {
-	it("normalizes multiline tool_call titles into single-line compactText and marks updates", async () => {
-		const { mapSessionUpdate } = await import("../src/acp/events.js");
+	it("preserves sanitized multiline titles and structured updates for display", async () => {
+		const { mapSessionUpdate, toolActivityText } = await import("../src/acp/events.js");
 		const start = mapSessionUpdate({
 			sessionId: "s1",
 			update: {
 				sessionUpdate: "tool_call",
 				toolCallId: "tc-1",
-				title: "Run\n  npm\ttest",
+				title: "Run\r\n  npm\ttest\u001b\u0085",
 				kind: "execute",
 				status: "in_progress",
 			},
@@ -133,10 +133,14 @@ describe("mapSessionUpdate tool activity", () => {
 			{
 				type: "tool",
 				isUpdate: false,
-				text: "\n[Antigravity tool: Run\n  npm\ttest — in_progress]\n",
-				compactText: "\n[Antigravity tool: Run npm test — in_progress]\n",
+				title: "Run\n  npm\ttest",
+				kind: "execute",
+				status: "in_progress",
 			},
 		]);
+
+		if (start[0]?.type !== "tool") throw new Error("missing tool activity");
+		expect(toolActivityText(start[0], false)).toBe("\n[Antigravity tool: Run npm test — in_progress]\n");
 
 		const update = mapSessionUpdate({
 			sessionId: "s1",
@@ -150,10 +154,9 @@ describe("mapSessionUpdate tool activity", () => {
 		expect(update[0]).toMatchObject({
 			type: "tool",
 			isUpdate: true,
+			title: "tc-1",
+			status: "completed",
+			details: "huge output",
 		});
-		if (update[0]?.type === "tool") {
-			expect(update[0].text).toContain("huge output");
-			expect(update[0].compactText).toBe("\n[Antigravity tool update: tc-1 — completed]\n");
-		}
 	});
 });

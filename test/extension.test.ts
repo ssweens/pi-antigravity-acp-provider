@@ -197,6 +197,13 @@ describe("extension entry point", () => {
 		const command = pi.commands.get("antigravity-acp")!;
 
 		expect(loadConfig().toolActivity).toBe("compact");
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		const compactTurn = await stream([user("emit tool activity")], "parent");
+		expect(compactTurn.content.map((block) => block.type)).toEqual(["thinking", "text"]);
+		expect(pi.appendEntry).toHaveBeenCalledExactlyOnceWith("antigravity-acp-tool-activity", {
+			type: "tool", isUpdate: false, title: "pi_echo", kind: "other", status: "in_progress",
+		});
+		pi.appendEntry.mockClear();
 
 		await command.handler("tool-activity off", ctx as never);
 		expect(loadConfig().toolActivity).toBe("off");
@@ -205,6 +212,7 @@ describe("extension entry point", () => {
 		const offTurn = await stream([user("emit tool activity")], "parent");
 		const offThinking = offTurn.content.filter((b) => b.type === "thinking").map((b) => b.thinking).join("\n");
 		expect(offThinking).not.toContain("[Antigravity tool:");
+		expect(pi.appendEntry).not.toHaveBeenCalled();
 
 		const selectCtx = createFakeContext({
 			sessionId: "parent",
@@ -216,8 +224,12 @@ describe("extension entry point", () => {
 
 		const fullTurn = await stream([user("emit tool activity", 2)], "parent");
 		const fullThinking = fullTurn.content.filter((b) => b.type === "thinking").map((b) => b.thinking).join("\n");
-		expect(fullThinking).toContain("[Antigravity tool: pi_echo — in_progress]");
-		expect(fullThinking).toContain("[Antigravity tool update: tc-1 — completed]");
+		expect(fullThinking).not.toContain("Antigravity tool");
+		expect(fullTurn.content.some((block) => block.type === "toolCall")).toBe(false);
+		expect(pi.appendEntry).toHaveBeenCalledTimes(2);
+		expect(pi.appendEntry).toHaveBeenLastCalledWith("antigravity-acp-tool-activity", {
+			type: "tool", isUpdate: true, title: "tc-1", status: "completed",
+		});
 
 		await command.handler("tool-activity invalid", ctx as never);
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([

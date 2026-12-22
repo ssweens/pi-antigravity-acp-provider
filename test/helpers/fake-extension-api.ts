@@ -18,6 +18,7 @@ export interface FakeExtensionApi {
 	handlers: Map<string, Handler[]>;
 	listeners: Map<string, EventListener[]>;
 	sendMessage: ReturnType<typeof vi.fn>;
+	appendEntry: ReturnType<typeof vi.fn>;
 	emit(type: string, payload: object, ctx: FakeContext): Promise<void>;
 }
 
@@ -28,8 +29,11 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 	const handlers = new Map<string, Handler[]>();
 	const listeners = new Map<string, EventListener[]>();
 	const sendMessage = vi.fn();
+	const appendEntry = vi.fn();
 	const api = {
 		sendMessage,
+		appendEntry,
+		registerEntryRenderer: vi.fn(),
 		registerProvider(provider: Provider) {
 			providers.push(provider);
 			registry.set(provider.id, provider);
@@ -62,6 +66,7 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 		handlers,
 		listeners,
 		sendMessage,
+		appendEntry,
 		async emit(type, payload, ctx) {
 			for (const handler of handlers.get(type) ?? []) await handler({ type, ...payload }, ctx);
 		},
@@ -71,6 +76,7 @@ export function createFakeExtensionApi(registry: FakeProviderRegistry): FakeExte
 export interface FakeContext {
 	cwd: string;
 	hasUI: true;
+	mode: "tui";
 	sessionManager: { getSessionId(): string };
 	model: { provider: string };
 	isIdle: ReturnType<typeof vi.fn>;
@@ -82,6 +88,7 @@ export function createFakeContext(options: { sessionId: string; cwd?: string; se
 	return {
 		cwd: options.cwd ?? process.cwd(),
 		hasUI: true,
+		mode: "tui",
 		sessionManager: { getSessionId: () => options.sessionId },
 		model: { provider: "antigravity-acp" },
 		isIdle: vi.fn(() => true),

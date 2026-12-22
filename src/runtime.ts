@@ -46,7 +46,7 @@ import {
 	QUESTION_TOOL_NAME,
 } from "./constants.js";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
-import { mapSessionUpdate } from "./acp/events.js";
+import { mapSessionUpdate, toolActivityText, type AcpToolActivity } from "./acp/events.js";
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
 import {
@@ -182,6 +182,7 @@ export type AntigravityConnectionFactory = (options: AntigravityConnectionOption
 export class AntigravityRuntime {
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly questions = new Map<string, QuestionForm>();
+	private readonly toolActivityViews = new Map<string, (activity: AcpToolActivity) => void>();
 	/** Output of turns that ended with no Pi stream attached, by binding key. */
 	private readonly replays = new Map<string, Backlog>();
 	private readonly resolvedBindings = new Set<Binding>();
@@ -500,6 +501,14 @@ export class AntigravityRuntime {
 		this.toolActivityMode = mode;
 	}
 
+	/** A TUI session displays ACP tool activity separately from assistant thinking. */
+	onToolActivity(piSessionId: string, render: (activity: AcpToolActivity) => void): () => void {
+		this.toolActivityViews.set(piSessionId, render);
+		return () => {
+			if (this.toolActivityViews.get(piSessionId) === render) this.toolActivityViews.delete(piSessionId);
+		};
+	}
+
 	getPermission(requestId: string): PermissionView | undefined {
 		for (const binding of this.resolvedBindings) {
 			if (binding.permission?.id === requestId) return permissionView(binding.permission);
@@ -610,6 +619,7 @@ export class AntigravityRuntime {
 		const pending = [...this.bindings.values()];
 		this.bindings.clear();
 		this.replays.clear();
+		this.toolActivityViews.clear();
 		for (const binding of this.resolvedBindings) {
 			cancelPermission(binding);
 			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
@@ -1282,10 +1292,14 @@ export class AntigravityRuntime {
 			else if (activity.type === "thought") emit(activity.delta, true);
 			else if (activity.type === "plan") emit(activity.text, true);
 			else if (activity.type === "tool") {
-				if (this.toolActivityMode === "full") {
-					emit(activity.text, true);
-				} else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
-					emit(activity.compactText, true);
+				const mode = this.toolActivityMode;
+				if (mode === "off" || (mode === "compact" && activity.isUpdate)) continue;
+				const render = binding.piSessionId ? this.toolActivityViews.get(binding.piSessionId) : undefined;
+				if (render) {
+					if (mode === "compact") delete activity.details;
+					render(activity);
+				} else {
+					emit(toolActivityText(activity, mode === "full"), true);
 				}
 			} else if (activity.type === "usage") {
 				binding.contextUsed = activity.used;
