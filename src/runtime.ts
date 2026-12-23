@@ -40,10 +40,14 @@ import {
 	DELEGATE_TOOL_NAME,
 	DELEGATION_POLICY,
 	DEFAULT_MAX_BINDINGS,
+	FROZEN_RESTART_MS,
+	FROZEN_TURN_MS,
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	PROVIDER_TOOL_NAMES,
 	QUESTION_TOOL_NAME,
+	ACTIVITY_TOOL_NAME,
 } from "./constants.js";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
 import { mapSessionUpdate, toolActivityText, type AcpToolActivity } from "./acp/events.js";
@@ -85,7 +89,9 @@ interface PendingPiTool {
 }
 
 /** Output produced while no Pi stream was attached to the running ACP turn. */
-type Backlog = Array<{ thinking: boolean; text: string }>;
+type Backlog = Array<{ thinking: boolean; text: string; card?: AcpToolActivity }>;
+/** agy's announcement of a call to one of Pi's own tools. */
+const BRIDGED_CALL = /^Run mcp_pi-bridge_/u;
 
 interface Binding {
 	key: string;
@@ -95,8 +101,8 @@ interface Binding {
 	session: AcpNewSessionResponse;
 	mode: PermissionMode;
 	serverMode: string;
+	/** Instructions agy was last given; a difference is sent with the next prompt. */
 	instructionsFingerprint: string | undefined;
-	needsReconstruction: boolean;
 	modelId: string;
 	messageCount: number;
 	historyFingerprint: string;
@@ -117,6 +123,9 @@ interface Binding {
 	/** A prompt injected into the running turn; agy ends the older prompt and answers this one. */
 	nextPrompt: Promise<PromptResponse> | undefined;
 	backlog: Backlog;
+	/** The current Pi message ends with a card for one of agy's own tools; Pi continues right after it. */
+	cardTimer: ReturnType<typeof setTimeout> | undefined;
+	cardBoundary: boolean;
 	/** Requests from agy that arrived between two Pi stream slices and wait for the next one. */
 	writerWaiters: Array<() => void>;
 	abortRequested: boolean;
@@ -147,6 +156,7 @@ export interface PermissionToolResult {
 export interface AntigravityRuntimeOptions {
 	maxBindings?: number;
 	idleMs?: number;
+	frozenRestartMs?: number;
 	toolActivityMode?: ToolActivityMode;
 }
 
@@ -182,7 +192,8 @@ export type AntigravityConnectionFactory = (options: AntigravityConnectionOption
 export class AntigravityRuntime {
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly questions = new Map<string, QuestionForm>();
-	private readonly toolActivityViews = new Map<string, (activity: AcpToolActivity) => void>();
+	/** Pi sessions that show agy's own tools as Pi tool cards. */
+	private readonly toolCardSessions = new Set<string>();
 	/** Output of turns that ended with no Pi stream attached, by binding key. */
 	private readonly replays = new Map<string, Backlog>();
 	private readonly resolvedBindings = new Set<Binding>();
@@ -204,6 +215,9 @@ export class AntigravityRuntime {
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly maxBindings: number;
 	private readonly idleMs: number;
+	private readonly frozenRestartMs: number;
+	/** Turns already restarted after a freeze. A slow reply must not be cut off again and again. */
+	private readonly restartedTurns = new Set<string>();
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
 	private toolActivityMode: ToolActivityMode;
@@ -223,6 +237,7 @@ export class AntigravityRuntime {
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
+		this.frozenRestartMs = options?.frozenRestartMs ?? FROZEN_RESTART_MS;
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -501,12 +516,10 @@ export class AntigravityRuntime {
 		this.toolActivityMode = mode;
 	}
 
-	/** A TUI session displays ACP tool activity separately from assistant thinking. */
-	onToolActivity(piSessionId: string, render: (activity: AcpToolActivity) => void): () => void {
-		this.toolActivityViews.set(piSessionId, render);
-		return () => {
-			if (this.toolActivityViews.get(piSessionId) === render) this.toolActivityViews.delete(piSessionId);
-		};
+	/** A TUI session shows agy's own tools as Pi tool cards instead of thinking text. */
+	setToolCards(piSessionId: string, enabled: boolean): void {
+		if (enabled) this.toolCardSessions.add(piSessionId);
+		else this.toolCardSessions.delete(piSessionId);
 	}
 
 	getPermission(requestId: string): PermissionView | undefined {
@@ -530,6 +543,7 @@ export class AntigravityRuntime {
 		const binding = this.resolved(`sid:${piSessionId}`);
 		const writer = binding && liveWriter(binding);
 		if (!writer || !binding.turnCompletion || binding.abortRequested || binding.permission || binding.pendingTools.size > 0) return false;
+		if (this.endCardSlice(binding)) return true;
 		writer.done("stop");
 		this.commitProgress(binding, writer.message);
 		return true;
@@ -610,6 +624,8 @@ export class AntigravityRuntime {
 		this.bumpSessionEpoch(key);
 		this.queues.delete(key);
 		this.replays.delete(key);
+		this.toolCardSessions.delete(piSessionId);
+		this.restartedTurns.delete(key);
 		const binding = await this.bindings.get(key)?.catch(() => undefined);
 		if (!binding) return;
 		const completion = binding.turnCompletion;
@@ -633,7 +649,7 @@ export class AntigravityRuntime {
 		const pending = [...this.bindings.values()];
 		this.bindings.clear();
 		this.replays.clear();
-		this.toolActivityViews.clear();
+		this.toolCardSessions.clear();
 		for (const binding of this.resolvedBindings) {
 			cancelPermission(binding);
 			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
@@ -678,9 +694,14 @@ export class AntigravityRuntime {
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			// Check before continuation early returns as well as before fresh prompts.
-			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode ||
-				binding.toolFingerprint !== piToolFingerprint(tools)) {
+			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
 				await this.invalidateBinding(binding);
+				this.assertSessionEpoch(key, epoch, sessionEpoch);
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+			} else if (binding.toolFingerprint !== piToolFingerprint(tools)) {
+				// A new worker is needed to serve the new tools; it resumes the same agy conversation.
+				if (binding.turnCompletion) abortTurn(binding);
+				await this.dropBinding(key, binding, false);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 			} else if (isConnectionDead(binding.connection)) {
@@ -716,7 +737,6 @@ export class AntigravityRuntime {
 					}
 					this.attachWriter(binding, writer);
 					this.touchBinding(binding);
-					this.noteContinuationInstructions(binding, context);
 					// A steer queued while Pi ran the tool follows its result. Returning the result alone
 					// would let the turn run on without it, so inject it into the same turn.
 					let steerStart = context.messages.length;
@@ -726,7 +746,7 @@ export class AntigravityRuntime {
 						if (message.role === "user") steerStart = index;
 					}
 					const steer = steerStart < context.messages.length
-						? adaptPromptToCapabilities(buildPromptParts(context, false, steerStart, true), binding.initialize).prompt
+						? adaptPromptToCapabilities(buildPromptParts(context, false, steerStart), binding.initialize).prompt
 						: undefined;
 					binding.pendingContextCount = context.messages.length;
 					binding.pendingContextFingerprint = messagesFingerprint(context.messages);
@@ -766,14 +786,15 @@ export class AntigravityRuntime {
 			// Send a steer that way instead of queueing it behind the turn. A turn that is being
 			// cancelled, or still streams to another request, keeps its queue order.
 			if (binding.turnCompletion && !binding.abortRequested && !liveWriter(binding) && !isConnectionDead(binding.connection)) {
-				const prompt = this.steerPrompt(binding, context);
-				if (prompt && !options.signal?.aborted) {
+				const join = this.joinTurn(binding, context);
+				const frozen = join?.prompt !== undefined && this.canResume(binding) &&
+					binding.connection.quietMs(binding.session.sessionId) >= FROZEN_TURN_MS;
+				if (join && !frozen && !options.signal?.aborted) {
 					this.attachWriter(binding, writer);
 					this.touchBinding(binding);
-					this.noteContinuationInstructions(binding, context);
 					binding.pendingContextCount = context.messages.length;
 					binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-					this.injectPrompt(binding, prompt);
+					if (join.prompt) this.injectPrompt(binding, join.prompt);
 					await this.awaitContinuation(binding, options.signal);
 					if (!writer.finished) {
 						writer.fail(
@@ -783,8 +804,8 @@ export class AntigravityRuntime {
 					}
 					return;
 				}
-				// Aborted, or Pi's history no longer matches what this turn was given. Nothing listens
-				// to the turn any more, so it would only hold the next request up.
+				// Frozen, aborted, or Pi's history no longer matches what this turn was given. The turn
+				// would only hold the next request up; a resumed worker takes it instead.
 				await this.stopTurn(binding);
 			}
 
@@ -802,7 +823,7 @@ export class AntigravityRuntime {
 				// A queued caller may hold an obsolete binding after shutdown/mode changes.
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 				if (
-					binding.needsReconstruction || binding.mode !== this.permissionMode ||
+					binding.mode !== this.permissionMode ||
 					this.confirmedMode(binding) !== this.permissionMode ||
 					binding.toolFingerprint !== piToolFingerprint(tools) ||
 					context.messages.length < binding.messageCount ||
@@ -838,7 +859,8 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart),
+					buildPromptParts(context, fresh, unseenStart,
+						!fresh && binding.instructionsFingerprint !== instructionFingerprint(context), this.restartedTurns.has(key)),
 					binding.initialize,
 				);
 				await this.modeChanges;
@@ -853,7 +875,6 @@ export class AntigravityRuntime {
 				}
 				if (options.signal?.aborted) throw abortError();
 				binding.instructionsFingerprint = instructionFingerprint(context);
-				binding.needsReconstruction = false;
 				binding.pendingContextCount = context.messages.length;
 				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
 				binding.contextUsed = undefined;
@@ -870,13 +891,22 @@ export class AntigravityRuntime {
 				let response = await binding.connection.prompt({ sessionId: binding.session.sessionId, prompt: parts.prompt });
 				// agy answers a prompt `end_turn` as soon as a newer one is injected; the turn's real
 				// result is the newest prompt's response.
-				for (let next = binding.nextPrompt; next; next = binding.nextPrompt) {
-					binding.nextPrompt = undefined;
-					this.metrics.record(response, usageFromPrompt(response, model));
-					response = await next;
+				for (;;) {
+					const next = binding.nextPrompt;
+					if (next) {
+						binding.nextPrompt = undefined;
+						this.metrics.record(response, usageFromPrompt(response, model));
+						response = await next;
+						continue;
+					}
+					// Pi is about to continue after a tool card; that request receives the result.
+					this.endCardSlice(binding);
+					if (!binding.cardBoundary || binding.abortRequested || isConnectionDead(binding.connection)) break;
+					await this.nextWriter(binding);
 				}
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				if (binding.abortRequested) throw abortError();
+				if (this.restartedTurns.delete(key)) binding.connection.limitSilence(this.frozenRestartMs);
 				const usage = usageFromPrompt(response, model);
 				this.metrics.record(response, usage);
 				const activeWriter = liveWriter(binding);
@@ -938,10 +968,21 @@ export class AntigravityRuntime {
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
-				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
+				if (isAbort(error) || binding.abortRequested) {
+					abortTurn(binding);
+					this.restartedTurns.delete(key);
+				} else if (persistent && isStalledTurn(error)) {
+					// Pi retries this request. agy already has it, so the resumed worker is told to
+					// continue; sending it again would repeat finished commands.
+					this.commitProgress(binding, (binding.writer ?? writer).message);
+					this.restartedTurns.add(key);
+				}
 				// Evict closing connections before failing the stream can wake a retry.
 				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
 				binding.writer?.fail(error, isAbort(error));
+				// After session/cancel agy can accept the next prompt and never run it. Continue the
+				// conversation on a new worker, which resumes it, rather than trust this one.
+				if (binding.abortRequested && persistent && this.canResume(binding)) await this.dropBinding(key, binding, false);
 				throw error;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
@@ -952,6 +993,9 @@ export class AntigravityRuntime {
 				binding.turnCompletion = undefined;
 				binding.nextPrompt = undefined;
 				binding.backlog = [];
+				if (binding.cardTimer) clearTimeout(binding.cardTimer);
+				binding.cardTimer = undefined;
+				binding.cardBoundary = false;
 				releaseWriterWaiters(binding);
 				binding.abortRequested = false;
 				binding.writer = undefined;
@@ -988,13 +1032,24 @@ export class AntigravityRuntime {
 
 	private attachWriter(binding: Binding, writer: PiEventWriter): void {
 		binding.writer = writer;
+		binding.cardBoundary = false;
 		const replay = this.replays.get(binding.key);
 		this.replays.delete(binding.key);
-		for (const entry of [...(replay ?? []), ...binding.backlog]) {
-			if (entry.thinking) writer.thinking(entry.text);
+		const entries = [...(replay ?? []), ...binding.backlog];
+		binding.backlog = [];
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index]!;
+			if (entry.card) {
+				// A card from a turn that already ended has nothing left to continue; only its text is shown.
+				if (binding.turnCompletion) this.showToolCard(binding, writer, entry.card);
+			} else if (binding.cardTimer) {
+				// Text after a card belongs to the next Pi message.
+				binding.backlog = entries.slice(index);
+				this.endCardSlice(binding);
+				break;
+			} else if (entry.thinking) writer.thinking(entry.text);
 			else writer.text(entry.text);
 		}
-		binding.backlog = [];
 		releaseWriterWaiters(binding);
 	}
 
@@ -1005,16 +1060,49 @@ export class AntigravityRuntime {
 		binding.nextPrompt = next;
 	}
 
-	/** The user input the running turn has not seen. Undefined when the warm history no longer matches. */
-	private steerPrompt(binding: Binding, context: Context): ContentBlock[] | undefined {
+	/** Adds a card for one of agy's own tools. The Pi message ends there, so later output follows the card. */
+	private showToolCard(binding: Binding, writer: PiEventWriter, activity: AcpToolActivity): void {
+		const { type: _type, ...card } = activity;
+		writer.toolCall(crypto.randomUUID(), ACTIVITY_TOOL_NAME, card);
+		// agy announces parallel tools together; keep them in one message.
+		if (binding.cardTimer) clearTimeout(binding.cardTimer);
+		binding.cardTimer = setTimeout(() => this.endCardSlice(binding), TOOL_BATCH_MS);
+		binding.cardTimer.unref?.();
+	}
+
+	/** Ends a Pi message that has tool cards. False when it has none, or a Pi tool batch ends it instead. */
+	private endCardSlice(binding: Binding): boolean {
+		if (!binding.cardTimer) return false;
+		clearTimeout(binding.cardTimer);
+		binding.cardTimer = undefined;
+		const writer = liveWriter(binding);
+		if (!writer || binding.pendingTools.size > 0) return false;
+		binding.cardBoundary = true;
+		writer.done("toolUse");
+		this.commitProgress(binding, writer.message);
+		return true;
+	}
+
+	private canResume(binding: Binding): boolean {
+		return this.sessionStore !== undefined && Boolean(binding.initialize.agentCapabilities?.sessionCapabilities?.resume);
+	}
+
+	/**
+	 * How a request joins the running turn: with the user input the turn has not seen, or by listening
+	 * only, after a tool card. Undefined when the warm history no longer matches.
+	 */
+	private joinTurn(binding: Binding, context: Context): { prompt?: ContentBlock[] } | undefined {
 		const seen = binding.messageCount;
-		if (binding.needsReconstruction || context.messages.length < seen ||
+		if (context.messages.length < seen ||
 			messagesFingerprint(context.messages.slice(0, seen)) !== binding.historyFingerprint) return undefined;
 		const expected = context.messages[seen];
-		const unseenStart = expected?.role === "assistant" && binding.expectedAssistantFingerprint === messageFingerprint(expected)
+		let unseenStart = expected?.role === "assistant" && binding.expectedAssistantFingerprint === messageFingerprint(expected)
 			? seen + 1 : seen;
-		if (!context.messages.slice(unseenStart).some((message) => message.role === "user")) return undefined;
-		return adaptPromptToCapabilities(buildPromptParts(context, false, unseenStart, true), binding.initialize).prompt;
+		// agy ran these tools itself; Pi's placeholder results tell it nothing.
+		for (let message = context.messages[unseenStart]; message?.role === "toolResult" && message.toolName === ACTIVITY_TOOL_NAME;
+			message = context.messages[unseenStart]) unseenStart++;
+		if (!context.messages.slice(unseenStart).some((message) => message.role === "user")) return {};
+		return { prompt: adaptPromptToCapabilities(buildPromptParts(context, false, unseenStart), binding.initialize).prompt };
 	}
 
 	private findContinuationKey(context: Context): string | undefined {
@@ -1097,7 +1185,7 @@ export class AntigravityRuntime {
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
 				? planToolProjection(tools)
-				: tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
+				: tools.filter((tool) => !PROVIDER_TOOL_NAMES.has(tool.name)).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
 			let mcpServer;
 			if (tools.length > 0 && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
 				bridge = new PiMcpBridge({
@@ -1120,7 +1208,9 @@ export class AntigravityRuntime {
 						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal, policy);
 						session = { sessionId: saved.acpSessionId, ...resumed };
 						restored = true;
-					} catch {
+					} catch (error) {
+						// Falling through to a new session would lose the conversation; let Pi retry the resume.
+						if (isTimeout(error)) throw error;
 						// Some Antigravity builds advertise the draft method before implementing it.
 					}
 				}
@@ -1129,7 +1219,8 @@ export class AntigravityRuntime {
 						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal, policy);
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
-					} catch {
+					} catch (error) {
+						if (isTimeout(error)) throw error;
 						this.sessionStore?.remove(saved.piSessionId);
 					}
 				}
@@ -1158,8 +1249,7 @@ export class AntigravityRuntime {
 				session,
 				mode,
 				serverMode,
-				instructionsFingerprint: undefined,
-				needsReconstruction: false,
+				instructionsFingerprint: restored ? saved?.instructionsFingerprint : undefined,
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
 				historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
@@ -1178,6 +1268,8 @@ export class AntigravityRuntime {
 				turnCompletion: undefined,
 				nextPrompt: undefined,
 				backlog: [],
+				cardTimer: undefined,
+				cardBoundary: false,
 				writerWaiters: [],
 				abortRequested: false,
 				piSessionId,
@@ -1186,6 +1278,7 @@ export class AntigravityRuntime {
 				lastUsedSeq: ++this.usageSeq,
 			};
 			binding = createdBinding;
+			if (this.canResume(createdBinding) && !this.restartedTurns.has(key)) connection.limitSilence(this.frozenRestartMs);
 			this.bindingPromises.set(createdBinding, entryPromise);
 			this.persistBinding(createdBinding);
 			this.resolvedBindings.add(createdBinding);
@@ -1193,6 +1286,7 @@ export class AntigravityRuntime {
 			void connection.process.exited.then(() => {
 				cancelPermission(createdBinding);
 				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
+				releaseWriterWaiters(createdBinding);
 				this.resolvedBindings.delete(createdBinding);
 				this.syncIdleCleanupTimer();
 				void bridge?.close().catch(() => undefined);
@@ -1215,7 +1309,6 @@ export class AntigravityRuntime {
 
 	private persistBinding(binding: Binding): void {
 		if (!binding.piSessionId) return;
-		if (binding.needsReconstruction) { this.sessionStore?.remove(binding.piSessionId); return; }
 		this.sessionStore?.save({
 			piSessionId: binding.piSessionId,
 			acpSessionId: binding.session.sessionId,
@@ -1226,6 +1319,7 @@ export class AntigravityRuntime {
 			...(binding.expectedAssistantFingerprint
 				? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
 				: {}),
+			...(binding.instructionsFingerprint ? { instructionsFingerprint: binding.instructionsFingerprint } : {}),
 			lastActive: Date.now(),
 		});
 	}
@@ -1331,9 +1425,10 @@ export class AntigravityRuntime {
 			return;
 		}
 		if (!binding.writer || binding.abortRequested) return;
-		const writer = liveWriter(binding);
-		// Between Pi tool slices, a running turn's output waits for the next writer.
+		// Between Pi messages, a running turn's output waits for the next writer.
 		const emit = (text: string, thinking: boolean) => {
+			this.endCardSlice(binding);
+			const writer = liveWriter(binding);
 			if (writer) {
 				if (thinking) writer.thinking(text);
 				else writer.text(text);
@@ -1346,16 +1441,20 @@ export class AntigravityRuntime {
 			else if (activity.type === "tool") {
 				const mode = this.toolActivityMode;
 				if (mode === "off" || (mode === "compact" && activity.isUpdate)) continue;
-				const render = binding.piSessionId ? this.toolActivityViews.get(binding.piSessionId) : undefined;
-				if (render) {
+				const writer = liveWriter(binding);
+				if (binding.piSessionId && this.toolCardSessions.has(binding.piSessionId)) {
+					// Pi shows its own card for a bridged call.
+					if (BRIDGED_CALL.test(activity.title)) continue;
 					if (mode === "compact") delete activity.details;
-					render(activity);
+					if (writer) this.showToolCard(binding, writer, activity);
+					else if (binding.turnCompletion) bufferCard(binding.backlog, activity);
 				} else {
 					emit(toolActivityText(activity, mode === "full"), true);
 				}
 			} else if (activity.type === "usage") {
 				binding.contextUsed = activity.used;
 				binding.inferences += 1;
+				const writer = liveWriter(binding);
 				if (writer) writer.message.usage.totalTokens = activity.used;
 			}
 		}
@@ -1440,15 +1539,6 @@ export class AntigravityRuntime {
 		if (!current) return undefined;
 		if (current === binding.serverMode) return binding.mode;
 		return normalizeServerMode(current);
-	}
-
-	private noteContinuationInstructions(binding: Binding, context: Context): void {
-		if (binding.instructionsFingerprint !== instructionFingerprint(context)) {
-			// ACP has no system-update RPC. Finish this immutable prompt, then rebuild;
-			// do not persist a fingerprint claiming the new instructions reached ACP.
-			binding.needsReconstruction = true;
-			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
-		}
 	}
 
 	private async invalidateBinding(binding: Binding): Promise<void> {
@@ -1612,7 +1702,8 @@ function findPermissionResult(context: Context, requestId: string): PermissionTo
 }
 
 function messagesFingerprint(messages: Context["messages"]): string {
-	const fingerprints = messages.map(messageFingerprint);
+	// Instructions and tools change without the conversation changing; each is tracked on its own.
+	const fingerprints = messages.map((message) => message.role === "system" ? "system" : messageFingerprint(message));
 	return createHash("sha256").update(fingerprints.join("\n")).digest("hex");
 }
 
@@ -1696,9 +1787,13 @@ function liveWriter(binding: Binding): PiEventWriter | undefined {
 	return binding.writer && !binding.writer.finished ? binding.writer : undefined;
 }
 
+function bufferCard(backlog: Backlog, card: AcpToolActivity): void {
+	backlog.push({ thinking: true, text: "", card });
+}
+
 function bufferOutput(backlog: Backlog, text: string, thinking: boolean): void {
 	const last = backlog.at(-1);
-	if (last?.thinking === thinking) last.text += text;
+	if (last && !last.card && last.thinking === thinking) last.text += text;
 	else backlog.push({ thinking, text });
 	let excess = backlog.reduce((total, entry) => total + entry.text.length, 0) - MAX_BACKLOG_CHARS;
 	// Keep the most recent output; the oldest entries go first.
@@ -1748,6 +1843,14 @@ async function raceAuthentication<T>(
 
 function isConnectionDead(connection: AntigravityAcpConnection): boolean {
 	return connection.closed === true || !connection.process.alive;
+}
+
+function isStalledTurn(error: unknown): boolean {
+	return isTimeout(error) && (error as AntigravityAcpError).details?.reason === "turn_stalled";
+}
+
+function isTimeout(error: unknown): boolean {
+	return error instanceof AntigravityAcpError && error.code === "timeout";
 }
 
 function isAbort(error: unknown): boolean {

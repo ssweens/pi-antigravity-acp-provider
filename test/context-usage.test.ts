@@ -91,7 +91,8 @@ describe("prompt context", () => {
 			messages: [
 				{ role: "user", content: "already owned", timestamp: 1 },
 				{ role: "user", content: "externally inserted", timestamp: 2 },
-				{ role: "user", content: "current", timestamp: 3 },
+				{ role: "assistant", content: [{ type: "text", text: "REPLY" }], api: "x", provider: "other", model: "m", usage: usageFromPrompt({ stopReason: "end_turn" }), stopReason: "stop", timestamp: 3 },
+				{ role: "user", content: "current", timestamp: 4 },
 			],
 		};
 		const result = buildPromptParts(context, false, 1);
@@ -104,11 +105,25 @@ describe("prompt context", () => {
 	});
 });
 
+describe("a note an extension adds after the user's prompt", () => {
+	it.each([true, false])("keeps the prompt in the request, not in untrusted history (fresh=%s)", (fresh) => {
+		const { prompt } = buildPromptParts({ messages: [
+			{ role: "user", content: "earlier", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "REPLY" }], api: "x", provider: "other", model: "m", usage: usageFromPrompt({ stopReason: "end_turn" }), stopReason: "stop", timestamp: 2 },
+			{ role: "user", content: "DO THE TASK", timestamp: 3 },
+			{ role: "user", content: "[MODE NOTE]", timestamp: 4 },
+		] }, fresh, fresh ? undefined : 2);
+		expect(prompt.flatMap((block) => block.type === "text" ? [block.text] : []).join("")).toMatch(/DO THE TASK\n\n\[MODE NOTE\]$/u);
+		expect(JSON.stringify(prompt.filter((block) => block.type === "resource"))).not.toContain("DO THE TASK");
+	});
+});
+
 describe("instruction safety", () => {
 	it("preserves instructions and untrusted-history labels despite long history", () => {
 		const result = buildPromptParts({ systemPrompt: "  REQUIRED_PROJECT_RULE  ", messages: [
-			{ role: "user", content: "x".repeat(40_000), timestamp: 1 },
-			{ role: "user", content: "next", timestamp: 2 },
+			{ role: "user", content: "x".repeat(240_000), timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "REPLY" }], api: "x", provider: "other", model: "m", usage: usageFromPrompt({ stopReason: "end_turn" }), stopReason: "stop", timestamp: 2 },
+			{ role: "user", content: "next", timestamp: 3 },
 		]}, true);
 		const text = JSON.stringify(result.prompt);
 		expect(text).toContain("  REQUIRED_PROJECT_RULE  ");

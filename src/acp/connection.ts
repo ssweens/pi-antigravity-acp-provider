@@ -20,7 +20,7 @@ import { CANCEL_GRACE_MS, PACKAGE_VERSION } from "../constants.js";
 import { boundedNdjsonStream } from "./bounded-stream.js";
 import { abortError, AntigravityAcpError, AcpOperationTimeoutError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
-import { PromptWatchdog } from "./prompt-watchdog.js";
+import { FIRST_RESPONSE_MS, PromptWatchdog } from "./prompt-watchdog.js";
 import { AcpDiagnostics, type AcpOperation } from "./diagnostics.js";
 import { ResourceExhaustionTracker } from "./quota.js";
 import {
@@ -33,6 +33,8 @@ import {
 } from "./session-state.js";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
+/** Opening a session takes about a second; a hung one is replaced sooner than waited out. */
+const SESSION_SETUP_TIMEOUT_MS = 20_000;
 
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
@@ -65,7 +67,7 @@ export class AntigravityAcpConnection {
 	private readonly connection: ClientConnection;
 	private readonly diagnostics: AcpDiagnostics;
 	private readonly operationTimeoutMs: number;
-	private readonly promptIdleTimeoutMs: number;
+	private promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
 	private readonly promptGuards = new Map<string, PromptGuard>();
 	private readonly protocolFailure: Promise<never>;
@@ -230,7 +232,7 @@ export class AntigravityAcpConnection {
 		const response = await this.withAbort(
 			this.withDeadline(
 				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, ...sessionMeta(systemPromptAppend) }),
-				this.operationTimeoutMs,
+				Math.min(this.operationTimeoutMs, SESSION_SETUP_TIMEOUT_MS),
 				"session/new",
 			),
 			signal,
@@ -254,7 +256,7 @@ export class AntigravityAcpConnection {
 		const response = await this.withAbort(
 			this.withDeadline(
 				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, ...sessionMeta(systemPromptAppend) }),
-				this.operationTimeoutMs,
+				Math.min(this.operationTimeoutMs, SESSION_SETUP_TIMEOUT_MS),
 				"session/load",
 			),
 			signal,
@@ -273,7 +275,7 @@ export class AntigravityAcpConnection {
 		const response = await this.withAbort(
 			this.withDeadline(
 				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, ...sessionMeta(systemPromptAppend) }),
-				this.operationTimeoutMs,
+				Math.min(this.operationTimeoutMs, SESSION_SETUP_TIMEOUT_MS),
 				"session/resume",
 			),
 			signal,
@@ -337,6 +339,16 @@ export class AntigravityAcpConnection {
 	/** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
 	holdPromptWatchdog(sessionId: string): () => void {
 		return this.promptGuards.get(sessionId)?.watchdog.hold() ?? (() => undefined);
+	}
+
+	/** Shortens the no-progress limit of later prompts, for a session that can be resumed after a restart. */
+	limitSilence(ms: number): void {
+		this.promptIdleTimeoutMs = Math.min(this.promptIdleTimeoutMs, ms);
+	}
+
+	/** See PromptWatchdog.quietMs. */
+	quietMs(sessionId: string): number {
+		return this.promptGuards.get(sessionId)?.watchdog.quietMs() ?? 0;
 	}
 
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
@@ -465,7 +477,9 @@ export class AntigravityAcpConnection {
 	private async withProgressWatchdog(request: PromptRequest): Promise<PromptResponse> {
 		// agy accepts a prompt while another runs: it answers the older one `end_turn` at once and
 		// carries the turn on under the newer one. Overlapping prompts share one liveness guard.
-		const guard = this.promptGuards.get(request.sessionId) ?? this.createPromptGuard(request.sessionId);
+		const running = this.promptGuards.get(request.sessionId);
+		running?.watchdog.expectResponse();
+		const guard = running ?? this.createPromptGuard(request.sessionId);
 		guard.prompts += 1;
 		try {
 			return await this.diagnostics.operation("session/prompt", () => Promise.race([
@@ -489,9 +503,10 @@ export class AntigravityAcpConnection {
 		const watchdog = new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, (busy, ms) => {
 			const detail = this.process.stderrTail.trim() ? `: ${this.process.stderrTail.trim()}` : "";
 			rejectStall(new AntigravityAcpError("timeout",
-				`Antigravity ACP session/prompt timed out: no ${busy ? "tool/permission " : ""}progress for ${ms}ms${detail}`));
+				`Antigravity ACP session/prompt timed out: no ${busy ? "tool/permission " : ""}progress for ${ms}ms${detail}`,
+				watchdog.responded ? { details: { reason: "turn_stalled" } } : undefined));
 			void this.close().catch(() => undefined);
-		});
+		}, FIRST_RESPONSE_MS);
 		// agy retries a 429 without updating or answering; fail the prompt before the idle watchdog.
 		const exhaustion = new ResourceExhaustionTracker((message) => {
 			const nextRetryMs = exhaustion.nextRetryDelayMs;

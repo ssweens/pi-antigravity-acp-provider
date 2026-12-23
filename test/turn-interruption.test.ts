@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { FROZEN_TURN_MS } from "../src/constants.js";
+import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime } from "../src/runtime.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
 
@@ -21,11 +23,12 @@ afterEach(async () => {
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-function setup(env: NodeJS.ProcessEnv = {}) {
+function setup(env: NodeJS.ProcessEnv = {}, saved = false, frozenRestartMs?: number) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steer-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
 	const runtime = new AntigravityRuntime((options) => new AntigravityAcpConnection({ ...options, command: process.execPath,
-		args: [fakeAgent], env: { ...process.env, ...env, FAKE_AGENT_LOG_FILE: log } }));
+		args: [fakeAgent], env: { ...process.env, ...env, FAKE_AGENT_LOG_FILE: log } }),
+		"yolo", saved ? new AcpSessionStore(path.join(root, "sessions.json")) : undefined, frozenRestartMs ? { frozenRestartMs } : undefined);
 	runtimes.push(runtime);
 	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
 		.map((line) => JSON.parse(line) as { method: string; prompt?: Array<{ type: string; text?: string }> });
@@ -71,6 +74,76 @@ describe("ACP turn interruption", () => {
 			expect(await pid(runtime)).not.toBe(oldPid);
 		}
 	}, 15_000);
+
+	it("resumes the conversation on a new worker after a cancel", async () => {
+		const { runtime, methods } = setup({}, true);
+		const original = user("background work");
+		const controller = new AbortController();
+		const first = start(runtime, [original], controller.signal);
+		await streamed(first, "started");
+		const oldPid = await pid(runtime);
+		controller.abort();
+		const aborted = await drain(first);
+
+		const next = await drain(start(runtime, [original, aborted, user("hello", 2)]));
+		expect(text(next)).toBe("Hello");
+		expect(await pid(runtime)).not.toBe(oldPid);
+		expect(methods("session/new")).toHaveLength(1);
+		expect(methods("session/resume")).toHaveLength(1);
+		expect(methods("session/prompt").at(-1)?.prompt).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("restarts a frozen turn for a new message instead of queueing behind it", async () => {
+		const { runtime, turns, methods } = setup({}, true);
+		const original = user("background work");
+		const first = start(runtime, [original]);
+		await streamed(first, "started");
+		const quiet = vi.spyOn(AntigravityAcpConnection.prototype, "quietMs").mockReturnValue(FROZEN_TURN_MS);
+		try {
+			runtime.yieldForSteer(SESSION);
+			const slice = await drain(first);
+			const next = await drain(start(runtime, [original, slice, user("status?", 2)]));
+			expect(text(next)).toBe("Hello");
+			expect(turns().map(({ method }) => method)).toEqual(["session/prompt", "session/cancel", "session/prompt"]);
+			expect(methods("session/resume")).toHaveLength(1);
+			expect(turns()[2]?.prompt).toEqual([{ type: "text", text: "status?" }]);
+		} finally { quiet.mockRestore(); }
+	});
+
+	it("restarts a frozen turn once and continues it without sending the request again", async () => {
+		const limit = vi.spyOn(AntigravityAcpConnection.prototype, "limitSilence");
+		try {
+			const { runtime, methods } = setup({}, true, 300);
+			const original = user("background work");
+			const frozen = await drain(start(runtime, [original]));
+			expect(frozen.stopReason).toBe("error");
+			expect(frozen.errorMessage).toContain("timed out");
+			expect(limit).toHaveBeenCalledTimes(1);
+
+			// Pi's automatic retry repeats the request without the failed reply.
+			const retry = await drain(start(runtime, [original]));
+			expect(retry.stopReason).toBe("stop");
+			expect(methods("session/new")).toHaveLength(1);
+			expect(methods("session/resume")).toHaveLength(1);
+			const sent = JSON.stringify(methods("session/prompt")[1]?.prompt);
+			expect(sent).toContain("already given in this session");
+			expect(sent).not.toContain("background work");
+			// The limit applied again only once the continued turn had finished.
+			expect(limit).toHaveBeenCalledTimes(2);
+		} finally { limit.mockRestore(); }
+	});
+
+	it("keeps the conversation when Pi's tools change", async () => {
+		const { runtime, methods } = setup({}, true);
+		// Pi always sends instructions, so a tool change never adds or removes a message.
+		const request = (messages: Messages, withTools: boolean) => drain(runtime.stream(model,
+			{ systemPrompt: "RULES", messages, tools: withTools ? tools : [] }, { sessionId: SESSION, apiKey: "test-key" }));
+		const first = await request([user("hello")], false);
+		const next = await request([user("hello"), first, user("again", 2)], true);
+		expect(next.stopReason).toBe("stop");
+		expect(methods("session/new")).toHaveLength(1);
+		expect(methods("session/prompt").at(-1)?.prompt).toEqual([{ type: "text", text: "again" }]);
+	});
 
 	it("sends queued steers into the running turn without cancelling its background work", async () => {
 		const { runtime, methods } = setup();

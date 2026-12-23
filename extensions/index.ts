@@ -43,7 +43,7 @@ import { acquireSharedRuntime, releaseSharedRuntime } from "../src/shared-runtim
 import { runSetupWizard } from "../src/wizard.js";
 import { answerQuestionForm } from "./elicitation.js";
 import { completeAntigravityArguments } from "./command-completions.js";
-import { registerToolActivityRenderer, TOOL_ACTIVITY_ENTRY } from "./tool-activity.js";
+import { registerToolCards } from "./tool-activity.js";
 
 export type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 
@@ -64,8 +64,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	const shared = acquireSharedRuntime(connectionFactory);
 	const { runtime, provider } = shared;
 	pi.registerProvider(provider);
-	registerToolActivityRenderer(pi);
-	let unsubscribeToolActivity: (() => void) | undefined;
+	registerToolCards(pi);
 
 	// Other extensions ask for quota with `{ reply }` and get exactly one `{ ok, quota | error }`.
 	const unsubscribeQuota = pi.events.on(QUOTA_REQUEST_CHANNEL, (data) => {
@@ -331,10 +330,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		unsubscribeToolActivity?.();
-		unsubscribeToolActivity = ctx.mode === "tui"
-			? runtime.onToolActivity(ctx.sessionManager.getSessionId(), (activity) => pi.appendEntry(TOOL_ACTIVITY_ENTRY, activity))
-			: undefined;
+		runtime.setToolCards(ctx.sessionManager.getSessionId(), ctx.mode === "tui");
 		if (loadConfig().runtimeUpdates !== "notify") return;
 		if (inspectRuntimeSetup().launch?.kind === "agy-cli") return;
 		try {
@@ -359,7 +355,6 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		unsubscribeQuota();
-		unsubscribeToolActivity?.();
 		clearTimeout(steerPoll);
 		await runtime.closeSession(ctx.sessionManager.getSessionId());
 		await releaseSharedRuntime(shared, event.reason);

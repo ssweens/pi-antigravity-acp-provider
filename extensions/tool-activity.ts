@@ -1,39 +1,54 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Box, Text, TruncatedText } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Text, TruncatedText, type Component } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 
 import type { AcpToolActivity } from "../src/acp/events.js";
+import { ACTIVITY_TOOL_NAME } from "../src/constants.js";
 
-export const TOOL_ACTIVITY_ENTRY = "antigravity-acp-tool-activity";
+type Card = Partial<Omit<AcpToolActivity, "type">>;
 
-const statusLabels = {
-	pending: "Queued",
-	in_progress: "Started",
-	completed: "Completed",
-	failed: "Failed",
-} as const;
+/** Entries written by 0.2.0 builds that showed cards outside the message; old sessions still have them. */
+const LEGACY_ENTRY = "antigravity-acp-tool-activity";
 
-export function registerToolActivityRenderer(pi: ExtensionAPI): void {
-	pi.registerEntryRenderer<AcpToolActivity>(TOOL_ACTIVITY_ENTRY, ({ data }, { expanded }, theme) => {
-		if (!data || data.type !== "tool") return undefined;
-		const { title, kind, status, details, isUpdate } = data;
-		const text = title.replace(/\t/gu, "    ");
-		const breakAt = text.indexOf("\n");
-		const preview = breakAt < 0 ? text : `${text.slice(0, breakAt).trimEnd()} …`;
-		const label = theme.fg("muted", "Antigravity");
-		const state = status ? statusLabels[status] : isUpdate ? "Update" : undefined;
-		const stateLabel = state ? ` · ${theme.fg(status === "failed" ? "error" : "muted", state)}` : "";
-		const action = (value: string) => kind === "execute"
-			? theme.fg("toolTitle", theme.bold(value.startsWith("$ ") ? value : `$ ${value}`))
-			: kind === "read" && value.startsWith("File ")
-				? `${theme.fg("toolTitle", theme.bold("read"))} ${value.slice(5)}`
-				: theme.fg("toolTitle", theme.bold(value));
-		const background = status === "completed" ? "toolSuccessBg" : status === "failed" ? "toolErrorBg" : "toolPendingBg";
-		const box = new Box(1, 1, (line) => theme.bg(background, line));
-		const header = `${label}${stateLabel}  ${action(expanded ? text : preview)}`;
-		box.addChild(expanded ? new Text(header, 0, 0) : new TruncatedText(header, 0, 0));
-		if (expanded && details) {
-			box.addChild(new Text(`\n${details.replace(/\t/gu, "    ").split("\n").map((line) => theme.fg("toolOutput", line)).join("\n")}`, 0, 0));
-		}
+export function registerToolCards(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: ACTIVITY_TOOL_NAME,
+		label: "Antigravity",
+		description: "Displays a tool that Antigravity runs itself. Emitted by the provider only; never call it.",
+		parameters: Type.Object({
+			title: Type.String(),
+			isUpdate: Type.Optional(Type.Boolean()),
+			kind: Type.Optional(Type.String()),
+			status: Type.Optional(Type.String()),
+			details: Type.Optional(Type.String()),
+		}),
+		async execute() {
+			return { content: [{ type: "text", text: "Antigravity runs this tool itself; its output is not shown to Pi." }], details: undefined };
+		},
+		renderCall: (args, theme, { expanded }) => card(args as Card, expanded, theme),
+		renderResult: () => new Container(),
+	});
+	pi.registerEntryRenderer<Card>(LEGACY_ENTRY, ({ data }, { expanded }, theme) => {
+		if (!data?.title) return undefined;
+		const box = new Box(1, 1, (line) => theme.bg("toolPendingBg", line));
+		box.addChild(card(data, expanded, theme));
 		return box;
 	});
+}
+
+function card({ title = "tool", kind, status, details, isUpdate }: Card, expanded: boolean, theme: Theme): Component {
+	const text = title.replace(/\t/gu, "    ");
+	const breakAt = text.indexOf("\n");
+	const shown = expanded || breakAt < 0 ? text : `${text.slice(0, breakAt).trimEnd()} …`;
+	const action = kind === "execute"
+		? theme.fg("toolTitle", theme.bold(shown.startsWith("$ ") ? shown : `$ ${shown}`))
+		: kind === "read" && shown.startsWith("File ")
+			? `${theme.fg("toolTitle", theme.bold("read"))} ${shown.slice(5)}`
+			: theme.fg("toolTitle", theme.bold(shown));
+	const state = status === "failed" ? ` · ${theme.fg("error", "failed")}`
+		: isUpdate ? theme.fg("muted", ` · ${status === "completed" ? "completed" : "update"}`) : "";
+	const header = `${theme.fg("muted", "Antigravity")}${state}  ${action}`;
+	if (!expanded) return new TruncatedText(header, 0, 0);
+	const output = details?.replace(/\t/gu, "    ").split("\n").map((line) => theme.fg("toolOutput", line)).join("\n");
+	return new Text(output ? `${header}\n\n${output}` : header, 0, 0);
 }

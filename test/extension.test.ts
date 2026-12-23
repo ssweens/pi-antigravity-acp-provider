@@ -1,4 +1,4 @@
-import { normalizeContext, type Context, type Model } from "@earendil-works/pi-ai";
+import { normalizeContext, type AssistantMessage, type Context, type Model } from "@earendil-works/pi-ai";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AntigravityAcpError } from "../src/acp/errors.js";
 import { parseUsageQuota } from "../src/acp/usage-quota.js";
-import { QUOTA_REQUEST_CHANNEL, QUESTION_TOOL_NAME } from "../src/constants.js";
+import { ACTIVITY_TOOL_NAME, QUOTA_REQUEST_CHANNEL, QUESTION_TOOL_NAME } from "../src/constants.js";
 import { PERMISSION_TOOL_NAME } from "../src/runtime.js";
 import {
 	createFakeContext,
@@ -76,6 +76,26 @@ async function spyQuota() {
 function stream(messages: Context["messages"], sessionId: string, provider = registry.get("antigravity-acp")) {
 	if (!provider) throw new Error("antigravity-acp provider is not registered");
 	return provider.streamSimple(model, normalizeContext({ messages }), { sessionId, apiKey: "test-key" }).result();
+}
+
+const calls = (method: string) => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+	.map((line) => JSON.parse(line) as { method: string }).filter((entry) => entry.method === method);
+const cards = (messages: AssistantMessage[]) => messages.flatMap((message) => message.content)
+	.flatMap((block) => block.type === "toolCall" && block.name === ACTIVITY_TOOL_NAME ? [block.arguments] : []);
+
+/** Continues after tool cards the way Pi's agent loop does. */
+async function streamAll(prompt: string, sessionId: string, timestamp = 1): Promise<AssistantMessage[]> {
+	const messages: Context["messages"] = [user(prompt, timestamp)];
+	const replies: AssistantMessage[] = [];
+	for (;;) {
+		const reply = await stream(messages, sessionId);
+		replies.push(reply);
+		messages.push(reply);
+		const toolCalls = reply.content.filter((block) => block.type === "toolCall");
+		if (reply.stopReason !== "toolUse") return replies;
+		for (const call of toolCalls) messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: "placeholder" }], isError: false, timestamp });
+	}
 }
 
 // Synthetic ACP processes only: no Google account or real agent actions.
@@ -198,12 +218,14 @@ describe("extension entry point", () => {
 
 		expect(loadConfig().toolActivity).toBe("compact");
 		await pi.emit("session_start", { reason: "startup" }, ctx);
-		const compactTurn = await stream([user("emit tool activity")], "parent");
-		expect(compactTurn.content.map((block) => block.type)).toEqual(["thinking", "text"]);
-		expect(pi.appendEntry).toHaveBeenCalledExactlyOnceWith("antigravity-acp-tool-activity", {
-			type: "tool", isUpdate: false, title: "pi_echo", kind: "other", status: "in_progress",
-		});
-		pi.appendEntry.mockClear();
+		const compactTurn = await streamAll("emit tool activity", "parent");
+		// Text that follows a tool lands in a later message, so Pi shows it below the card.
+		expect(compactTurn.map((message) => [message.stopReason, message.content.map((block) => block.type)])).toEqual([
+			["toolUse", ["thinking", "toolCall"]],
+			["stop", ["text"]],
+		]);
+		expect(cards(compactTurn)).toEqual([{ isUpdate: false, title: "pi_echo", kind: "other", status: "in_progress" }]);
+		expect(calls("session/prompt")).toHaveLength(1);
 
 		await command.handler("tool-activity off", ctx as never);
 		expect(loadConfig().toolActivity).toBe("off");
@@ -212,7 +234,7 @@ describe("extension entry point", () => {
 		const offTurn = await stream([user("emit tool activity")], "parent");
 		const offThinking = offTurn.content.filter((b) => b.type === "thinking").map((b) => b.thinking).join("\n");
 		expect(offThinking).not.toContain("[Antigravity tool:");
-		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(cards([offTurn])).toEqual([]);
 
 		const selectCtx = createFakeContext({
 			sessionId: "parent",
@@ -222,14 +244,12 @@ describe("extension entry point", () => {
 		await command.handler("tool-activity", selectCtx as never);
 		expect(loadConfig().toolActivity).toBe("full");
 
-		const fullTurn = await stream([user("emit tool activity", 2)], "parent");
-		const fullThinking = fullTurn.content.filter((b) => b.type === "thinking").map((b) => b.thinking).join("\n");
-		expect(fullThinking).not.toContain("Antigravity tool");
-		expect(fullTurn.content.some((block) => block.type === "toolCall")).toBe(false);
-		expect(pi.appendEntry).toHaveBeenCalledTimes(2);
-		expect(pi.appendEntry).toHaveBeenLastCalledWith("antigravity-acp-tool-activity", {
-			type: "tool", isUpdate: true, title: "tc-1", status: "completed",
-		});
+		const fullTurn = await streamAll("emit tool activity", "parent", 2);
+		expect(JSON.stringify(fullTurn.map((message) => message.content.filter((block) => block.type === "thinking")))).not.toContain("Antigravity tool");
+		expect(cards(fullTurn)).toEqual([
+			{ isUpdate: false, title: "pi_echo", kind: "other", status: "in_progress" },
+			{ isUpdate: true, title: "tc-1", status: "completed" },
+		]);
 
 		await command.handler("tool-activity invalid", ctx as never);
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([

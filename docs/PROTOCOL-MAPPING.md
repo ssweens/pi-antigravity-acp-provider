@@ -268,8 +268,9 @@ AbortSignal fires
   → send session/cancel
   → end the Pi stream as aborted
   → hold the binding queue until the old prompt settles
-  → if the prompt settles within 5 seconds, reuse a healthy worker
-  → otherwise close the worker before sending a new prompt
+  → wait up to 5 seconds for the prompt to settle, then close the worker
+  → resume the same agy session on a new worker for the next prompt
+    (without resume support, a worker that settled is reused)
 ```
 
 A new prompt never joins the cancelled turn. If normal completion wins before abort is observed, the turn completes normally.

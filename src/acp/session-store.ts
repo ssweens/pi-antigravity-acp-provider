@@ -11,6 +11,7 @@ export interface SavedSessionRecord {
 	messageCount: number;
 	historyFingerprint: string;
 	expectedAssistantFingerprint?: string;
+	instructionsFingerprint?: string;
 	lastActive: number;
 }
 

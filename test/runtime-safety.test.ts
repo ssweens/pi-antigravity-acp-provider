@@ -425,7 +425,7 @@ describe("session lifecycle", () => {
 });
 
 describe("instruction updates during continuations", () => {
-	it.each([false, true])("rebuilds with changed instructions instead of pretending they reached ACP (restart=%s)", async (restart) => {
+	it.each([false, true])("gives changed instructions to the same conversation with the next prompt (restart=%s)", async (restart) => {
 		const fixture = setup();
 		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
 		const firstRuntime = setup(undefined, "yolo", store);
@@ -438,14 +438,16 @@ describe("instruction updates during continuations", () => {
 			{ role: "system", content: "UPDATED_RULE", timestamp: 3 },
 		] });
 		const second = await drain(firstRuntime.runtime.stream(model, context, { sessionId: "rules", apiKey: "test-key" }));
-		expect(second.stopReason).toBe("stop"); expect(store.get("rules")).toBeUndefined();
+		expect(second.stopReason).toBe("stop");
 		const next = restart ? setup(undefined, "yolo", store) : firstRuntime;
 		if (restart) await firstRuntime.runtime.close();
 		const third = await drain(next.runtime.stream(model, normalizeContext({ messages: [...context.messages, second, user("next", 4)] }), { sessionId: "rules", apiKey: "test-key" }));
 		expect(third.stopReason).toBe("stop");
 		const prompts = next.entries().filter((entry) => entry.method === "session/prompt");
 		expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("UPDATED_RULE");
-		if (!restart) expect(firstRuntime.connections).toHaveLength(2);
+		expect(JSON.stringify(prompts.at(-1)?.prompt)).not.toContain("# Prior conversation");
+		if (!restart) expect(firstRuntime.connections).toHaveLength(1);
+		else expect(next.entries().some((entry) => entry.method === "session/new")).toBe(false);
 	});
 
 	it("preserves instructions arriving during a permission continuation", async () => {
@@ -733,7 +735,7 @@ describe("context handoff transport", () => {
 			{ role: "assistant", content: [{ type: "toolCall", id: "external-call", name: "read", arguments: { path: "a.ts" } }],
 				api: model.api, provider: "other-provider", model: "external", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 2 },
-			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "x".repeat(40_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
+			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "x".repeat(240_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
 			{ role: "system", content: "NEW_RULE", sections: { rule: "UPDATED_RULE" }, timestamp: 4 },
 		] });
 		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, context, { sessionId: "handoff", apiKey: "test-key" }));
@@ -751,7 +753,7 @@ describe("context handoff transport", () => {
 		expect(reconstruction).toContain("[tool call read id=external-call]");
 		expect(reconstruction).toContain("## Tool result (read id=external-call)");
 		expect(reconstruction).toContain("RESULT_TAIL");
-		expect(reconstruction.slice(reconstruction.indexOf("# Prior conversation")).length).toBeLessThanOrEqual(32_000);
+		expect(reconstruction.slice(reconstruction.indexOf("# Prior conversation")).length).toBeLessThanOrEqual(200_000);
 	});
 });
 

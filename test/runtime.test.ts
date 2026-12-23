@@ -269,7 +269,7 @@ describe("AntigravityRuntime", () => {
 				model,
 				{
 					messages: [
-						{ role: "user", content: "changed", timestamp: 1 },
+						{ role: "user", content: "rewritten", timestamp: 1 },
 						{ role: "user", content: "continue", timestamp: 2 },
 					],
 				},
@@ -283,7 +283,7 @@ describe("AntigravityRuntime", () => {
 		}
 	});
 
-	it("recreates a warm session when transcript instructions change", async () => {
+	it("keeps a warm session when transcript instructions change", async () => {
 		const runtime = new AntigravityRuntime(
 			(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
 		);
@@ -305,7 +305,7 @@ describe("AntigravityRuntime", () => {
 			}), { sessionId: "system-delta", apiKey: "test-key" });
 			for await (const _event of second.stream) void _event;
 			expect(second.message.stopReason).toBe("stop");
-			expect((await runtime.snapshot()).processes[0]?.generation).not.toBe(generation);
+			expect((await runtime.snapshot()).processes[0]?.generation).toBe(generation);
 		} finally {
 			await runtime.close();
 		}

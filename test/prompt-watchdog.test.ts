@@ -48,6 +48,58 @@ describe("bounded prompt progress watchdog", () => {
 		watch.dispose();
 	});
 
+	it("fails a prompt agy never starts well before the idle limit", () => {
+		vi.useFakeTimers();
+		const timeout = vi.fn();
+		const watch = new PromptWatchdog(1000, 5000, timeout, 100);
+		watch.arm();
+		vi.advanceTimersByTime(60);
+		// A wedged worker still names the session.
+		watch.noteUpdate({ sessionId: "s", update: { sessionUpdate: "session_info_update", title: "Title" } } as SessionNotification);
+		vi.advanceTimersByTime(40);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(false, 100);
+		watch.dispose();
+	});
+
+	it("counts silence as quiet only while nothing is outstanding", () => {
+		const { watch } = watchdog();
+		watch.noteUpdate(tool("in_progress"));
+		vi.advanceTimersByTime(80);
+		expect(watch.quietMs()).toBe(0);
+		watch.noteUpdate(tool("completed"));
+		vi.advanceTimersByTime(80);
+		expect(watch.quietMs()).toBe(80);
+		watch.dispose();
+	});
+
+	it("expects a prompt answer to a message that joins a running turn, unless work is outstanding", () => {
+		vi.useFakeTimers();
+		const timeout = vi.fn();
+		const watch = new PromptWatchdog(1000, 5000, timeout, 100);
+		watch.noteUpdate(tool("in_progress"));
+		watch.expectResponse();
+		vi.advanceTimersByTime(900);
+		expect(timeout).not.toHaveBeenCalled();
+		watch.noteUpdate(tool("completed"));
+		watch.expectResponse();
+		vi.advanceTimersByTime(100);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(false, 100);
+		watch.dispose();
+	});
+
+	it("uses the idle limit once agy has responded", () => {
+		vi.useFakeTimers();
+		const timeout = vi.fn();
+		const watch = new PromptWatchdog(1000, 5000, timeout, 100);
+		watch.arm();
+		watch.noteUpdate(update);
+		vi.advanceTimersByTime(999);
+		expect(timeout).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(false, 1000);
+		watch.dispose();
+	});
+
 	it("allows streaming beyond the former absolute deadline", () => {
 		const { watch, timeout } = watchdog();
 		for (let i = 0; i < 30; i++) { vi.advanceTimersByTime(90); watch.noteUpdate(update); }
