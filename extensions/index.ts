@@ -31,6 +31,7 @@ import {
 	QUOTA_REQUEST_CHANNEL,
 	QUESTION_TOOL_NAME,
 } from "../src/constants.js";
+import { PROVIDER_ID } from "../src/models.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import {
 	PERMISSION_RESULT_KIND,
@@ -51,6 +52,9 @@ export type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 const CLAIMED_QUOTA_REQUESTS = Symbol.for("pi-antigravity-acp:quota-requests");
 const claimSlots = globalThis as unknown as Record<symbol, WeakSet<object> | undefined>;
 const claimedQuotaRequests = (claimSlots[CLAIMED_QUOTA_REQUESTS] ??= new WeakSet());
+
+const STEER_POLL_MS = 25;
+const STEER_QUEUE_WAIT_MS = 3_000;
 
 export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	registerAntigravityAcp(pi);
@@ -130,6 +134,29 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const response = ctx.hasUI ? await answerQuestionForm(form, ctx.ui, signal) : { action: "cancel" as const };
 			return { content: [{ type: "text", text: JSON.stringify(response) }], details: response };
 		},
+	});
+
+	let steerPoll: ReturnType<typeof setTimeout> | undefined;
+	pi.on("input", (event, ctx) => {
+		// Pi delivers a steer once the provider stream ends, but agy keeps its turn open while its
+		// background tasks run. End only the Pi stream: the tasks continue and agy takes the steer
+		// as a prompt into the same turn.
+		if (event.streamingBehavior !== "steer" || ctx.model?.provider !== PROVIDER_ID) return;
+		const id = ctx.sessionManager.getSessionId();
+		clearTimeout(steerPoll);
+		const deadline = Date.now() + STEER_QUEUE_WAIT_MS;
+		// This handler runs before Pi queues the message, and the steer can land between two
+		// streams: yield only once it is queued and a stream is live.
+		const poll = () => {
+			steerPoll = undefined;
+			try {
+				if (ctx.hasPendingMessages() && runtime.yieldForSteer(id)) return;
+			} catch {
+				return; // The session was replaced; its context is no longer usable.
+			}
+			if (Date.now() < deadline) steerPoll = setTimeout(poll, STEER_POLL_MS);
+		};
+		steerPoll = setTimeout(poll, STEER_POLL_MS);
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
@@ -333,6 +360,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	pi.on("session_shutdown", async (event, ctx) => {
 		unsubscribeQuota();
 		unsubscribeToolActivity?.();
+		clearTimeout(steerPoll);
 		await runtime.closeSession(ctx.sessionManager.getSessionId());
 		await releaseSharedRuntime(shared, event.reason);
 	});

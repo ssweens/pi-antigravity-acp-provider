@@ -72,6 +72,65 @@ describe("ACP turn interruption", () => {
 		}
 	}, 15_000);
 
+	it("sends queued steers into the running turn without cancelling its background work", async () => {
+		const { runtime, methods } = setup();
+		const original = user("background work");
+		const first = start(runtime, [original]);
+		await streamed(first, "started");
+		const oldPid = await pid(runtime);
+
+		expect(runtime.yieldForSteer(SESSION)).toBe(true);
+		const slice = await drain(first);
+		expect(slice.stopReason).toBe("stop");
+		expect(runtime.yieldForSteer(SESSION)).toBe(false);
+
+		const history = [original, slice, user("one", 2), user("finish now", 3)];
+		const second = await drain(start(runtime, history));
+		expect(second.stopReason).toBe("stop");
+		expect(text(second)).toBe("[steer: finish now]background done");
+		// The steers travel alone: the turn already holds the request and its own output.
+		expect(methods("session/prompt")[1]?.prompt?.map((block) => block.text).join("")).toBe("one\n\nfinish now");
+		expect(methods("session/cancel")).toHaveLength(0);
+		expect(await pid(runtime)).toBe(oldPid);
+
+		const next = await drain(start(runtime, [...history, second, user("hello", 4)]));
+		expect(next.stopReason).toBe("stop");
+		expect(methods("session/prompt")[2]?.prompt).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("keeps output that arrives between the stream ending and the steer", async () => {
+		const { runtime, methods } = setup();
+		const original = user("background work 300ms");
+		const first = start(runtime, [original]);
+		await streamed(first, "started");
+		expect(runtime.yieldForSteer(SESSION)).toBe(true);
+		const slice = await drain(first);
+		await vi.waitFor(async () => expect((await runtime.snapshot()).processes[0]?.turn).toBe("idle"), WAIT);
+
+		const second = await drain(start(runtime, [original, slice, user("hello", 2)]));
+		expect(text(second)).toBe("background doneHello");
+		expect(methods("session/prompt")[1]?.prompt).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("cancels the turn when a steered stream is aborted", async () => {
+		const { runtime, turns } = setup();
+		const original = user("background work");
+		const first = start(runtime, [original]);
+		await streamed(first, "started");
+		runtime.yieldForSteer(SESSION);
+		const slice = await drain(first);
+		const controller = new AbortController();
+		const second = start(runtime, [original, slice, user("status?", 2)], controller.signal);
+		await streamed(second, "[steer: status?]");
+
+		controller.abort();
+		const aborted = await drain(second);
+		expect(aborted.stopReason).toBe("aborted");
+		const next = await drain(start(runtime, [original, slice, user("status?", 2), aborted, user("hello", 3)]));
+		expect(text(next)).toBe("Hello");
+		expect(turns().map(({ method }) => method)).toEqual(["session/prompt", "session/prompt", "session/cancel", "session/prompt"]);
+	});
+
 	it("delivers a batch of queued steers at Pi's tool boundary without cancelling", async () => {
 		const { runtime, methods } = setup();
 		const original = user("background work then bridge");

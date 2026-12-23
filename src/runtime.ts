@@ -521,6 +521,20 @@ export class AntigravityRuntime {
 		return form ? structuredClone(form) : undefined;
 	}
 
+	/**
+	 * Ends the current Pi stream so Pi sends its queued steer; the ACP turn and its background tasks
+	 * keep running. False when no turn is streaming to Pi or it is parked on a Pi tool, which is a
+	 * delivery boundary already.
+	 */
+	yieldForSteer(piSessionId: string): boolean {
+		const binding = this.resolved(`sid:${piSessionId}`);
+		const writer = binding && liveWriter(binding);
+		if (!writer || !binding.turnCompletion || binding.abortRequested || binding.permission || binding.pendingTools.size > 0) return false;
+		writer.done("stop");
+		this.commitProgress(binding, writer.message);
+		return true;
+	}
+
 	/** Cancels the session's running ACP turn. agy also kills that turn's subagents and background tasks. */
 	async stopSession(piSessionId: string): Promise<boolean> {
 		const binding = this.resolved(`sid:${piSessionId}`);
@@ -748,6 +762,32 @@ export class AntigravityRuntime {
 				}
 			}
 
+			// agy takes a prompt mid-turn without interrupting its running tools or background tasks.
+			// Send a steer that way instead of queueing it behind the turn. A turn that is being
+			// cancelled, or still streams to another request, keeps its queue order.
+			if (binding.turnCompletion && !binding.abortRequested && !liveWriter(binding) && !isConnectionDead(binding.connection)) {
+				const prompt = this.steerPrompt(binding, context);
+				if (prompt && !options.signal?.aborted) {
+					this.attachWriter(binding, writer);
+					this.touchBinding(binding);
+					this.noteContinuationInstructions(binding, context);
+					binding.pendingContextCount = context.messages.length;
+					binding.pendingContextFingerprint = messagesFingerprint(context.messages);
+					this.injectPrompt(binding, prompt);
+					await this.awaitContinuation(binding, options.signal);
+					if (!writer.finished) {
+						writer.fail(
+							new AntigravityAcpError("protocol", "Antigravity ACP steered turn ended without completing the response"),
+							options.signal?.aborted === true,
+						);
+					}
+					return;
+				}
+				// Aborted, or Pi's history no longer matches what this turn was given. Nothing listens
+				// to the turn any more, so it would only hold the next request up.
+				await this.stopTurn(binding);
+			}
+
 			const previous = this.queues.get(key) ?? Promise.resolve();
 			let release!: () => void;
 			const queue = new Promise<void>((resolve) => { release = resolve; });
@@ -963,6 +1003,18 @@ export class AntigravityRuntime {
 		// The owner of the turn awaits it; a failure before then must not go unhandled.
 		void next.catch(() => undefined);
 		binding.nextPrompt = next;
+	}
+
+	/** The user input the running turn has not seen. Undefined when the warm history no longer matches. */
+	private steerPrompt(binding: Binding, context: Context): ContentBlock[] | undefined {
+		const seen = binding.messageCount;
+		if (binding.needsReconstruction || context.messages.length < seen ||
+			messagesFingerprint(context.messages.slice(0, seen)) !== binding.historyFingerprint) return undefined;
+		const expected = context.messages[seen];
+		const unseenStart = expected?.role === "assistant" && binding.expectedAssistantFingerprint === messageFingerprint(expected)
+			? seen + 1 : seen;
+		if (!context.messages.slice(unseenStart).some((message) => message.role === "user")) return undefined;
+		return adaptPromptToCapabilities(buildPromptParts(context, false, unseenStart, true), binding.initialize).prompt;
 	}
 
 	private findContinuationKey(context: Context): string | undefined {

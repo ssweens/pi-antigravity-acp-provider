@@ -259,7 +259,7 @@ Empty successful responses should still emit `start`, an empty text block start/
 
 ## 8. Cancellation mapping
 
-An abort in Pi (Escape) and `/antigravity-acp stop` both cancel the ACP turn. Enter alone uses Pi's normal queue and does not cancel the turn.
+An abort in Pi (Escape) and `/antigravity-acp stop` both cancel the ACP turn. Enter alone does not: the provider ends the Pi stream and sends the message as a second `session/prompt`. agy answers the older prompt `end_turn` and continues the same turn, with its background tasks, under the newer one.
 
 ```text
 AbortSignal fires

@@ -394,19 +394,38 @@ describe("cancelling through the extension", () => {
 		throw new Error(`turn ended before streaming: ${(await events.result()).errorMessage}`);
 	}
 
-	it("leaves Enter queued until Pi delivers it", async () => {
-		const { pi, ctx } = await load("queue");
-		const prompt = "background work 600ms";
-		const { result } = await startBackground("queue", undefined, prompt);
+	it("delivers Enter into the running turn once Pi has queued it", async () => {
+		const { pi, ctx } = await load("steer");
+		const { result } = await startBackground("steer");
+		let settled = false;
+		void result.then(() => { settled = true; });
+		// A follow-up waits for the turn to end by design.
 		ctx.hasPendingMessages.mockReturnValue(true);
-		await pi.emit("input", { text: "queued message", source: "interactive", streamingBehavior: "steer" }, ctx);
-		const first = await result;
-		expect(first.content).toEqual([{ type: "text", text: "started background done" }]);
-		expect(turns()).toHaveLength(1);
+		await pi.emit("input", { text: "later", source: "interactive", streamingBehavior: "followUp" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(settled).toBe(false);
+		// The handler runs before Pi queues the message; nothing ends until it is queued.
+		ctx.hasPendingMessages.mockReturnValue(false);
+		await pi.emit("input", { text: "finish now", source: "interactive", streamingBehavior: "steer" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(settled).toBe(false);
+		ctx.hasPendingMessages.mockReturnValue(true);
+		const slice = await result;
+		expect(slice.stopReason).toBe("stop");
 
-		const next = await stream([user(prompt), first, user("queued message", 2)], "queue");
-		expect(next.content.filter((block) => block.type === "text")).toEqual([{ type: "text", text: "Hello" }]);
-		expect(turns()[1]?.prompt).toEqual([{ type: "text", text: "queued message" }]);
+		const final = await stream([user("background work"), slice, user("finish now", 2)], "steer");
+		expect(final.content).toEqual([{ type: "text", text: "[steer: finish now]background done" }]);
+		expect(turns().map(({ method }) => method)).toEqual(["session/prompt", "session/prompt"]);
+	});
+
+	it("leaves other providers' steers alone", async () => {
+		const { pi, ctx } = await load("other");
+		await startBackground("other");
+		ctx.model.provider = "anthropic";
+		ctx.hasPendingMessages.mockReturnValue(true);
+		await pi.emit("input", { text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect((await (await sharedRuntime()).snapshot()).processes[0]?.turn).toBe("attached");
 	});
 
 	it("cancels on Escape in the UI and sends the correction as a new prompt", async () => {

@@ -163,7 +163,7 @@ There is no CI. Run `npm run check` (typecheck and unit tests) before landing; l
 
 ### Steering, Escape and stop
 
-- **Enter while Antigravity is running:** Pi queues your message. Pi delivers it when the current response ends or at its next tool boundary. Antigravity's own tools run inside the response and do not create a Pi tool boundary.
+- **Enter while Antigravity is running:** the provider ends the current Pi response and sends your message into the running Antigravity turn. Background commands and subagents keep running, and Antigravity answers in a new Pi response. If a Pi tool is running, your message is delivered when that tool finishes. A follow-up (`Alt+Enter`) waits for the turn to end.
 - **Escape, then Enter:** Escape stops the response in Pi and cancels the Antigravity turn, including its native subagents and background tasks. Your next message starts a new turn as soon as Antigravity confirms the cancellation.
 - **`/antigravity-acp stop`:** cancels the same turn explicitly.
 
