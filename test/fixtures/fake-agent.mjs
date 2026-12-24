@@ -277,6 +277,9 @@ for await (const line of rl) {
 		if (background) {
 			backgroundPromptId = id;
 			chunk("started ");
+			// agy reports usage once a model reply is complete.
+			if (!text.includes("mid-reply")) send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+				update: { sessionUpdate: "usage_update", used: 100, size: 1000000 } } });
 			if (text.includes("then bridge") && mcpServer) {
 				backgroundTool = new Promise((resolve) => setTimeout(resolve, Number(process.env.FAKE_BRIDGE_DELAY_MS ?? 150)))
 					.then(() => invokeMcpTool(mcpServer, "late call")).then((result) => chunk(`[tool: ${result}]`)).catch(() => undefined);

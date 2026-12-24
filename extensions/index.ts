@@ -136,29 +136,42 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	let steerPoll: ReturnType<typeof setTimeout> | undefined;
+	/** Steers typed but not delivered yet; follow-ups also count as pending messages in Pi. */
+	let steers = 0;
+	const clearSteers = () => {
+		clearTimeout(steerPoll);
+		steers = 0;
+	};
+	pi.on("message_end", (event) => {
+		if (event.message.role === "user" && steers > 0 && --steers === 0) clearTimeout(steerPoll);
+	});
 	pi.on("input", (event, ctx) => {
 		// Pi delivers a steer once the provider stream ends, but agy keeps its turn open while its
-		// background tasks run. End only the Pi stream: the tasks continue and agy takes the steer
-		// as a prompt into the same turn.
+		// background tasks run. Once agy is not replying, end only the Pi stream: the tasks continue
+		// and agy takes the steer as a prompt into the same turn.
 		if (event.streamingBehavior !== "steer" || ctx.model?.provider !== PROVIDER_ID) return;
 		const id = ctx.sessionManager.getSessionId();
 		clearTimeout(steerPoll);
-		const deadline = Date.now() + STEER_QUEUE_WAIT_MS;
-		// This handler runs before Pi queues the message, and the steer can land between two
-		// streams: yield only once it is queued and a stream is live.
+		steers += 1;
+		// This handler runs before Pi queues the message, and Pi may never queue it. Once queued, it
+		// stays pending until Pi delivers it or the user takes it back.
+		let deadline = Date.now() + STEER_QUEUE_WAIT_MS;
 		const poll = () => {
-			steerPoll = undefined;
 			try {
-				if (ctx.hasPendingMessages() && runtime.yieldForSteer(id)) return;
+				if (ctx.hasPendingMessages()) {
+					deadline = 0;
+					runtime.yieldForSteer(id);
+				} else if (Date.now() >= deadline) return clearSteers();
 			} catch {
-				return; // The session was replaced; its context is no longer usable.
+				return clearSteers(); // The session was replaced; its context is no longer usable.
 			}
-			if (Date.now() < deadline) steerPoll = setTimeout(poll, STEER_POLL_MS);
+			steerPoll = setTimeout(poll, STEER_POLL_MS);
 		};
 		steerPoll = setTimeout(poll, STEER_POLL_MS);
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
+		clearSteers();
 		// A terminating Pi tool can end the run without a continuation or a stream abort.
 		// Stop any leftover ACP turn without delaying Pi's next input.
 		void runtime.stopSession(ctx.sessionManager.getSessionId()).catch(() => undefined);
@@ -355,7 +368,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		unsubscribeQuota();
-		clearTimeout(steerPoll);
+		clearSteers();
 		await runtime.closeSession(ctx.sessionManager.getSessionId());
 		await releaseSharedRuntime(shared, event.reason);
 	});

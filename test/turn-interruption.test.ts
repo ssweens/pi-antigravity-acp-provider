@@ -44,6 +44,8 @@ async function drain(writer: PiEventWriter) { for await (const _event of writer.
 const text = (message: { content: Array<{ type: string; text?: string }> }) =>
 	message.content.map((block) => block.type === "text" ? block.text : "").join("");
 const streamed = (writer: PiEventWriter, expected: string) => vi.waitFor(() => expect(text(writer.message)).toContain(expected), WAIT);
+/** Ends the stream once agy has finished the reply it is writing. */
+const yielded = (runtime: AntigravityRuntime) => vi.waitFor(() => expect(runtime.yieldForSteer(SESSION)).toBe(true), WAIT);
 const pid = async (runtime: AntigravityRuntime) => (await runtime.snapshot()).processes[0]?.pid;
 
 // Synthetic ACP processes only: no Google account or real agent actions.
@@ -100,7 +102,7 @@ describe("ACP turn interruption", () => {
 		await streamed(first, "started");
 		const quiet = vi.spyOn(AntigravityAcpConnection.prototype, "quietMs").mockReturnValue(FROZEN_TURN_MS);
 		try {
-			runtime.yieldForSteer(SESSION);
+			await yielded(runtime);
 			const slice = await drain(first);
 			const next = await drain(start(runtime, [original, slice, user("status?", 2)]));
 			expect(text(next)).toBe("Hello");
@@ -152,7 +154,7 @@ describe("ACP turn interruption", () => {
 		await streamed(first, "started");
 		const oldPid = await pid(runtime);
 
-		expect(runtime.yieldForSteer(SESSION)).toBe(true);
+		await yielded(runtime);
 		const slice = await drain(first);
 		expect(slice.stopReason).toBe("stop");
 		expect(runtime.yieldForSteer(SESSION)).toBe(false);
@@ -171,12 +173,25 @@ describe("ACP turn interruption", () => {
 		expect(methods("session/prompt")[2]?.prompt).toEqual([{ type: "text", text: "hello" }]);
 	});
 
+	it("does not cut into a reply agy is still writing", async () => {
+		const { runtime, methods } = setup();
+		const original = user("background work 600ms mid-reply");
+		const first = start(runtime, [original]);
+		await streamed(first, "started");
+		expect(runtime.yieldForSteer(SESSION)).toBe(false);
+		const whole = await drain(first);
+		expect(text(whole)).toBe("started background done");
+		const next = await drain(start(runtime, [original, whole, user("hello", 2)]));
+		expect(text(next)).toBe("Hello");
+		expect(methods("session/prompt")).toHaveLength(2);
+	});
+
 	it("keeps output that arrives between the stream ending and the steer", async () => {
 		const { runtime, methods } = setup();
 		const original = user("background work 300ms");
 		const first = start(runtime, [original]);
 		await streamed(first, "started");
-		expect(runtime.yieldForSteer(SESSION)).toBe(true);
+		await yielded(runtime);
 		const slice = await drain(first);
 		await vi.waitFor(async () => expect((await runtime.snapshot()).processes[0]?.turn).toBe("idle"), WAIT);
 
@@ -190,7 +205,7 @@ describe("ACP turn interruption", () => {
 		const original = user("background work");
 		const first = start(runtime, [original]);
 		await streamed(first, "started");
-		runtime.yieldForSteer(SESSION);
+		await yielded(runtime);
 		const slice = await drain(first);
 		const controller = new AbortController();
 		const second = start(runtime, [original, slice, user("status?", 2)], controller.signal);

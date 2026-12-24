@@ -123,6 +123,9 @@ interface Binding {
 	/** A prompt injected into the running turn; agy ends the older prompt and answers this one. */
 	nextPrompt: Promise<PromptResponse> | undefined;
 	backlog: Backlog;
+	/** agy's model is producing a reply. It finishes that reply even if a newer prompt arrives. */
+	replying: boolean;
+	lastUpdateAt: number;
 	/** The current Pi message ends with a card for one of agy's own tools; Pi continues right after it. */
 	cardTimer: ReturnType<typeof setTimeout> | undefined;
 	cardBoundary: boolean;
@@ -536,13 +539,15 @@ export class AntigravityRuntime {
 
 	/**
 	 * Ends the current Pi stream so Pi sends its queued steer; the ACP turn and its background tasks
-	 * keep running. False when no turn is streaming to Pi or it is parked on a Pi tool, which is a
-	 * delivery boundary already.
+	 * keep running. False when no turn is streaming to Pi, when it is parked on a Pi tool, which is a
+	 * delivery boundary already, or while agy is replying: the rest of that reply would otherwise
+	 * appear below the steer as if it answered it. A reply silent for FROZEN_TURN_MS is not waited for.
 	 */
 	yieldForSteer(piSessionId: string): boolean {
 		const binding = this.resolved(`sid:${piSessionId}`);
 		const writer = binding && liveWriter(binding);
 		if (!writer || !binding.turnCompletion || binding.abortRequested || binding.permission || binding.pendingTools.size > 0) return false;
+		if (binding.replying && Date.now() - binding.lastUpdateAt < FROZEN_TURN_MS) return false;
 		if (this.endCardSlice(binding)) return true;
 		writer.done("stop");
 		this.commitProgress(binding, writer.message);
@@ -754,6 +759,7 @@ export class AntigravityRuntime {
 					for (const { pending, message } of results) {
 						binding.pendingTools.delete(pending.invocation.id);
 						pending.resolve(toMcpToolResult(message as ToolResultMessage));
+						binding.replying = true;
 					}
 					if (permission && permissionResult) {
 						binding.permission = undefined;
@@ -888,6 +894,8 @@ export class AntigravityRuntime {
 					onTurnAbort = () => { void this.stopTurn(promptBinding).catch(() => undefined); };
 					options.signal.addEventListener("abort", onTurnAbort, { once: true });
 				}
+				binding.replying = true;
+				binding.lastUpdateAt = Date.now();
 				let response = await binding.connection.prompt({ sessionId: binding.session.sessionId, prompt: parts.prompt });
 				// agy answers a prompt `end_turn` as soon as a newer one is injected; the turn's real
 				// result is the newest prompt's response.
@@ -1054,6 +1062,8 @@ export class AntigravityRuntime {
 	}
 
 	private injectPrompt(binding: Binding, prompt: ContentBlock[]): void {
+		binding.replying = true;
+		binding.lastUpdateAt = Date.now();
 		const next = binding.connection.prompt({ sessionId: binding.session.sessionId, prompt });
 		// The owner of the turn awaits it; a failure before then must not go unhandled.
 		void next.catch(() => undefined);
@@ -1268,6 +1278,8 @@ export class AntigravityRuntime {
 				turnCompletion: undefined,
 				nextPrompt: undefined,
 				backlog: [],
+				replying: false,
+				lastUpdateAt: Date.now(),
 				cardTimer: undefined,
 				cardBoundary: false,
 				writerWaiters: [],
@@ -1425,6 +1437,7 @@ export class AntigravityRuntime {
 			return;
 		}
 		if (!binding.writer || binding.abortRequested) return;
+		binding.lastUpdateAt = Date.now();
 		// Between Pi messages, a running turn's output waits for the next writer.
 		const emit = (text: string, thinking: boolean) => {
 			this.endCardSlice(binding);
@@ -1435,6 +1448,10 @@ export class AntigravityRuntime {
 			} else if (binding.turnCompletion) bufferOutput(binding.backlog, text, thinking);
 		};
 		for (const activity of mapSessionUpdate(notification)) {
+			// Usage is reported once a model reply is complete; a finished tool starts the next reply.
+			if (activity.type === "usage") binding.replying = false;
+			else if (activity.type === "text" || activity.type === "thought") binding.replying = true;
+			else if (activity.type === "tool") binding.replying = activity.status === "completed" || activity.status === "failed";
 			if (activity.type === "text") emit(activity.delta, false);
 			else if (activity.type === "thought") emit(activity.delta, true);
 			else if (activity.type === "plan") emit(activity.text, true);
